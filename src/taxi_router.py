@@ -3,12 +3,122 @@ import re
 import json
 import math
 import time
+import zlib
 import heapq
 import ssl
+import struct
 import threading
 import urllib.request
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+_BGL_PARKING_PREFIXES = {
+    0: "", 1: "PARKING", 2: "N", 3: "NE", 4: "E",
+    5: "SE", 6: "S", 7: "SW", 8: "W",
+    9: "NW", 10: "", 11: "DOCK",
+    12: "A", 13: "B", 14: "C", 15: "D", 16: "E",
+    17: "F", 18: "G", 19: "H", 20: "I", 21: "J",
+    22: "K", 23: "L", 24: "M", 25: "N", 26: "O",
+    27: "P", 28: "Q", 29: "R", 30: "S", 31: "T",
+    32: "U", 33: "V", 34: "W", 35: "X", 36: "Y",
+    37: "Z",
+}
+
+_BGL_RWY_DESIGNATORS = {0: "", 1: "L", 2: "R", 3: "C", 4: "W", 5: "A", 6: "B"}
+
+_BGL_SKIP_NAME_TOKENS = (
+    "modellib", "model_lib", "taxisign", "vdgs", "clutter",
+    "aerial", "cgl", "dem", "mesh", "trees", "traffic", "people",
+)
+
+
+def _bgl_decode_icao(dw, shift_bits=5):
+    val = (int(dw) & 0xFFFFFFFF) >> shift_bits
+    chars = []
+    while val > 0:
+        rem = val % 38
+        val //= 38
+        if rem == 0:
+            chars.append(" ")
+        elif 2 <= rem <= 11:
+            chars.append(chr(ord("0") + rem - 2))
+        elif 12 <= rem <= 37:
+            chars.append(chr(ord("A") + rem - 12))
+        else:
+            return ""
+    return "".join(reversed(chars)).strip()
+
+
+def _bgl_lon(dw):
+    return (int(dw) & 0xFFFFFFFF) * (360.0 / (3.0 * 0x10000000)) - 180.0
+
+
+def _bgl_lat(dw):
+    return 90.0 - (int(dw) & 0xFFFFFFFF) * (180.0 / (2.0 * 0x10000000))
+
+
+def _bgl_stand_from_entry(name_idx, suffix_idx, number, ptype, radius, hdg, lat, lon, airlines):
+    if ptype == 13:  # Ground service vehicles
+        return {"is_vehicle": True, "lat": lat, "lon": lon}
+    num_i = int(number)
+    pfx = _BGL_PARKING_PREFIXES.get(int(name_idx), "")
+    sfx = _BGL_PARKING_PREFIXES.get(int(suffix_idx), "") if 12 <= int(suffix_idx or 0) <= 37 else ""
+    if pfx in ("PARKING", "DOCK", ""):
+        base_ref = f"{num_i}{sfx}" if num_i >= 0 else (sfx or "0")
+    else:
+        base_ref = f"{pfx} {num_i}{sfx}" if num_i >= 0 else f"{pfx}{sfx}"
+
+    al_clean = [str(a).strip().upper() for a in (airlines or ()) if a and str(a).strip().upper() not in ("", "ANY", "NONE")]
+    is_cargo = (ptype == 5)
+    is_military = ptype in (6, 7)
+    is_fuel = (ptype == 12)
+    is_ga = False
+    if is_fuel:
+        is_ga = True
+    elif ptype in (1, 2):
+        is_ga = True
+    elif ptype == 3 and float(radius or 0.0) < 18.0 and not al_clean:
+        is_ga = True
+    elif ptype == 11 and float(radius or 0.0) < 16.0 and not al_clean:
+        is_ga = True
+
+    rad_f = float(radius or 0.0)
+    if ptype in (14, 15) or rad_f >= 35.0:
+        ws = max(round(rad_f * 2.0, 2), 80.0)
+    elif ptype == 10 or rad_f >= 27.0 or (ptype == 5 and rad_f >= 25.0):
+        ws = max(round(rad_f * 2.0, 2), 68.5)
+    elif ptype == 9:
+        ws = max(round(rad_f * 2.0, 2), 46.0)
+    elif ptype == 8:
+        ws = max(round(rad_f * 2.0, 2), 36.0)
+    else:
+        ws = max(round(rad_f * 2.0, 2), 20.0)
+
+    has_jw = bool(ptype in (8, 9, 10, 15))
+    msfs_compact = re.sub(r"^([A-Z]+)\s+(\d+[A-Z]*)$", r"\1\2", base_ref.strip().upper())
+    return {
+        "ref": base_ref.strip(),
+        "name": base_ref.strip(),
+        "msfs_stand": msfs_compact,
+        "name_idx": int(name_idx),
+        "number": num_i,
+        "suffix": sfx,
+        "ptype": int(ptype),
+        "radius": round(rad_f, 2),
+        "lat": round(float(lat), 6),
+        "lon": round(float(lon), 6),
+        "heading": round(float(hdg) % 360.0, 1),
+        "wingspan": ws,
+        "has_jetway": has_jw,
+        "is_cargo": is_cargo,
+        "is_ga": is_ga,
+        "is_military": is_military,
+        "is_fuel_box": is_fuel,
+        "airlines": al_clean,
+        "gsx_airlines": list(al_clean),
+        "_pfx": pfx,
+    }
 
 
 def haversine_m(lat1, lon1, lat2, lon2):
@@ -78,12 +188,21 @@ class TaxiRouter:
         self._icao_locks = {}
         self._mirror_idx = 0
         self.bgl_geometry_provider = None
+        self.builtin_runways = None
+        self.builtin_stands_coords = None
+        self.msfs_package_roots = None
+        self._builtin_db_loaded = False
+        self._builtin_db_lock = threading.Lock()
+        self._bgl_index_loaded = False
+        self._bgl_index_lock = threading.Lock()
+        self._bgl_by_icao = {}
         if cache_dir is None:
             import sys
             if getattr(sys, 'frozen', False):
                 cache_dir = os.path.dirname(sys.executable)
             else:
                 cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        self.cache_dir = cache_dir
         self.cache_file = os.path.join(cache_dir, "taxi_charts_cache.json")
         if not defer_load:
             self.ensure_disk_cache_loaded()
@@ -211,20 +330,19 @@ class TaxiRouter:
                 chart["stands"] = [dict(s) for s in synth_stands]
                 modified = True
 
-        # 4. Globally prune dangling dead-end taxiway cul-de-sacs & orphaned grass holding points
-        if chart.get("_deadend_pruned_v") != 3:
-            pc_tw, pc_hp = self._prune_dangling_taxiway_stubs(chart)
-            chart["_deadend_pruned_v"] = 3
-            modified = True
-            if pc_tw > 0 or pc_hp > 0:
-                chart.pop("_apron_hull_sig", None)
-                self._ensure_complete_apron_surfaces(chart)
-                all_lats = [p[0] for r in (chart.get("runways") or []) for p in (r.get("points") or [])] + [
-                    p[0] for t in (chart.get("taxiways") or []) for p in (t.get("points") or [])
-                ]
-                all_lons = [p[1] for r in (chart.get("runways") or []) for p in (r.get("points") or [])] + [
-                    p[1] for t in (chart.get("taxiways") or []) for p in (t.get("points") or [])
-                ]
+        # 4. Run geom_v=5 deterministic topological auto-heal (runway length verification,
+        #    <=18m micro-gap bridging, and <=35m iterative dead-end stub pruning)
+        if int(chart.get("geom_v") or 0) < 5 or chart.get("_deadend_pruned_v") != 5:
+            if self._auto_heal_chart_geom_v5(chart):
+                modified = True
+            chart["geom_v"] = 5
+            chart["_deadend_pruned_v"] = 5
+            all_lats = [p[0] for r in (chart.get("runways") or []) for p in (r.get("points") or [])] + [
+                p[0] for t in (chart.get("taxiways") or []) for p in (t.get("points") or [])
+            ]
+            all_lons = [p[1] for r in (chart.get("runways") or []) for p in (r.get("points") or [])] + [
+                p[1] for t in (chart.get("taxiways") or []) for p in (t.get("points") or [])
+            ]
 
         if modified and all_lats and all_lons:
             min_lat, max_lat = min(all_lats), max(all_lats)
@@ -288,6 +406,1720 @@ class TaxiRouter:
             if s.startswith(p) and len(s) > len(p):
                 s = s[len(p):]
         return re.sub(r'^([A-Z]*)0+(\d+[A-Z]*)$', r'\1\2', s)
+
+    def _ensure_builtin_db_loaded(self):
+        if self._builtin_db_loaded and self.builtin_runways is not None and self.builtin_stands_coords is not None:
+            return
+        with self._builtin_db_lock:
+            if self._builtin_db_loaded and self.builtin_runways is not None and self.builtin_stands_coords is not None:
+                return
+            if self.builtin_runways is None:
+                self.builtin_runways = {}
+            if self.builtin_stands_coords is None:
+                self.builtin_stands_coords = {}
+            import sys
+            candidates = []
+            if getattr(sys, "frozen", False):
+                exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+                candidates.append(os.path.join(exe_dir, "default_airports_db.bin"))
+                candidates.append(os.path.join(exe_dir, "..", "default_airports_db.bin"))
+            if hasattr(sys, "_MEIPASS"):
+                candidates.append(os.path.join(sys._MEIPASS, "default_airports_db.bin"))
+            if getattr(self, "cache_dir", None):
+                candidates.append(os.path.join(self.cache_dir, "default_airports_db.bin"))
+            base_src = os.path.dirname(os.path.abspath(__file__))
+            candidates.append(os.path.join(base_src, "..", "default_airports_db.bin"))
+            candidates.append(os.path.abspath("default_airports_db.bin"))
+            for db_p in candidates:
+                if db_p and os.path.isfile(db_p):
+                    try:
+                        with open(db_p, "rb") as f:
+                            raw_db = json.loads(zlib.decompress(f.read()).decode("utf-8"))
+                        if isinstance(raw_db, dict):
+                            if not self.builtin_runways and isinstance(raw_db.get("_runways"), dict):
+                                self.builtin_runways = raw_db["_runways"]
+                            if not self.builtin_stands_coords:
+                                st_coords = {}
+                                for k, entries in raw_db.items():
+                                    if str(k).startswith("_") or not isinstance(entries, list):
+                                        continue
+                                    pts_k = []
+                                    for ent in entries:
+                                        if isinstance(ent, list) and len(ent) >= 6 and ent[2] not in (12, 13):
+                                            pts_k.append((float(ent[4]), float(ent[5])))
+                                    if pts_k:
+                                        st_coords[str(k).upper()] = pts_k
+                                self.builtin_stands_coords = st_coords
+                        break
+                    except Exception:
+                        pass
+            self._builtin_db_loaded = True
+
+    def _get_db_runways(self, icao):
+        self._ensure_builtin_db_loaded()
+        icao_u = str(icao or "").strip().upper()
+        if not icao_u or not isinstance(self.builtin_runways, dict):
+            return []
+        return self.builtin_runways.get(icao_u) or []
+
+    def _get_db_stand_coords(self, icao):
+        self._ensure_builtin_db_loaded()
+        icao_u = str(icao or "").strip().upper()
+        if not icao_u or not isinstance(self.builtin_stands_coords, dict):
+            return []
+        return self.builtin_stands_coords.get(icao_u) or []
+
+    def _verify_and_repair_runways_from_db(self, icao, chart):
+        """
+        Compares parsed runway lengths against `default_airports_db.bin`.
+        If any runway is truncated by > 10%, reconstructs the full runway centerline
+        and threshold nodes directly from the database coordinates.
+        Returns True if any runway was reconstructed or restored.
+        """
+        if not isinstance(chart, dict):
+            return False
+        icao_u = str(icao or chart.get("icao") or "").strip().upper()
+        if not icao_u:
+            return False
+        db_rwys = self._get_db_runways(icao_u)
+        if not db_rwys:
+            return False
+
+        rwys = chart.get("runways") or []
+        changed = False
+
+        def _norm_rwy_parts(ref_s):
+            parts = [
+                re.sub(r"^(\d)([LRC]?)$", r"0\1\2", p.strip().upper())
+                for p in str(ref_s or "").replace("-", "/").replace(";", "/").split("/")
+                if p.strip()
+            ]
+            return set(parts), parts
+
+        matched_db_indices = set()
+        for rwy in rwys:
+            pts = rwy.get("points") or []
+            if len(pts) < 2:
+                continue
+            r_set, _ = _norm_rwy_parts(rwy.get("ref"))
+            if not r_set:
+                continue
+            cur_len = float(rwy.get("length_m") or haversine_m(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1]))
+            best_db_i = None
+            for idx_d, dbr in enumerate(db_rwys):
+                if not isinstance(dbr, list) or len(dbr) < 7:
+                    continue
+                db_set, _ = _norm_rwy_parts(dbr[0])
+                if db_set == r_set or (len(r_set) == 1 and r_set.issubset(db_set)):
+                    la1, lo1, la2, lo2 = float(dbr[3]), float(dbr[4]), float(dbr[5]), float(dbr[6])
+                    mid_la, mid_lo = 0.5 * (la1 + la2), 0.5 * (lo1 + lo2)
+                    if abs(pts[0][0] - mid_la) <= 0.12 and abs(pts[0][1] - mid_lo) <= 0.16:
+                        best_db_i = idx_d
+                        break
+            if best_db_i is None:
+                continue
+            matched_db_indices.add(best_db_i)
+            dbr = db_rwys[best_db_i]
+            db_ref = str(dbr[0]).strip().upper()
+            la1, lo1, la2, lo2 = float(dbr[3]), float(dbr[4]), float(dbr[5]), float(dbr[6])
+            db_coord_len = haversine_m(la1, lo1, la2, lo2)
+            db_len = max(float(dbr[1] or 0.0), db_coord_len)
+            if db_coord_len >= 350.0 and cur_len < 0.90 * db_len:
+                new_pts = [[round(la1, 6), round(lo1, 6)], [round(la2, 6), round(lo2, 6)]]
+                rwy["ref"] = db_ref
+                rwy["points"] = new_pts
+                rwy["length_m"] = round(db_coord_len, 1)
+                rwy["ends"] = self._compute_runway_ends(db_ref, new_pts)
+                changed = True
+
+        # If chart has 0 runways, populate directly from default_airports_db.bin
+        if not rwys and db_rwys:
+            restored = []
+            for dbr in db_rwys:
+                if isinstance(dbr, list) and len(dbr) >= 7:
+                    db_ref = str(dbr[0]).strip().upper()
+                    la1, lo1, la2, lo2 = float(dbr[3]), float(dbr[4]), float(dbr[5]), float(dbr[6])
+                    rlen = haversine_m(la1, lo1, la2, lo2)
+                    if rlen >= 350.0:
+                        new_pts = [[round(la1, 6), round(lo1, 6)], [round(la2, 6), round(lo2, 6)]]
+                        restored.append({
+                            "ref": db_ref,
+                            "points": new_pts,
+                            "length_m": round(rlen, 1),
+                            "ends": self._compute_runway_ends(db_ref, new_pts),
+                        })
+            if restored:
+                chart["runways"] = restored
+                changed = True
+
+        if changed:
+            rwy_ids = []
+            for rwy in sorted(chart.get("runways", []), key=lambda r: -r.get("length_m", 0)):
+                for end_id in (rwy.get("ends") or {}).keys():
+                    if end_id not in rwy_ids:
+                        rwy_ids.append(end_id)
+            chart["available_runways"] = rwy_ids
+        return changed
+
+    def _discover_msfs_package_dirs(self):
+        roots = []
+        seen = set()
+
+        def _add_root(p):
+            if p and os.path.isdir(p):
+                np = os.path.normcase(os.path.abspath(p))
+                if np not in seen:
+                    seen.add(np)
+                    roots.append(p)
+
+        for r in (self.msfs_package_roots or ()):
+            _add_root(r)
+
+        for cfg_cand in (
+            os.path.join(self.cache_dir, "settings.json") if getattr(self, "cache_dir", None) else "",
+            os.path.abspath("settings.json"),
+        ):
+            if cfg_cand and os.path.isfile(cfg_cand):
+                try:
+                    with open(cfg_cand, "r", encoding="utf-8") as sf:
+                        s_data = json.load(sf)
+                    for k in ("msfs_community_path", "msfs_community2024_path"):
+                        for raw_p in str(s_data.get(k) or "").split(";"):
+                            rp = raw_p.strip()
+                            if rp and os.path.isdir(rp):
+                                _add_root(rp)
+                                par = os.path.dirname(rp)
+                                for sub in ("Official2020", "Official2024", "StreamedPackages", "Community", "Community2024"):
+                                    _add_root(os.path.join(par, sub))
+                except Exception:
+                    pass
+
+        for ucfg in (
+            os.path.expandvars(r"%LOCALAPPDATA%\Packages\Microsoft.Limitless_8wekyb3d8bbwe\LocalCache\UserCfg.opt"),
+            os.path.expandvars(r"%APPDATA%\Microsoft Flight Simulator 2024\UserCfg.opt"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Packages\Microsoft.FlightSimulator_8wekyb3d8bbwe\LocalCache\UserCfg.opt"),
+            os.path.expandvars(r"%APPDATA%\Microsoft Flight Simulator\UserCfg.opt"),
+        ):
+            if os.path.isfile(ucfg):
+                try:
+                    with open(ucfg, "r", encoding="utf-8", errors="ignore") as uf:
+                        for line in uf:
+                            if "InstalledPackagesPath" in line:
+                                m = re.search(r'"([^"]+)"', line)
+                                if m and os.path.isdir(m.group(1)):
+                                    for sub in ("Official2020", "Official2024", "StreamedPackages", "Community", "Community2024"):
+                                        _add_root(os.path.join(m.group(1), sub))
+                except Exception:
+                    pass
+        return roots
+
+    def _scan_single_bgl_header_icaos(self, bgl_path):
+        """
+        Ultra-fast header-only scan of a `.bgl` file: seeks strictly to Section 0x0003 (Airport)
+        and reads subrecord headers `(sid, ssz, cnt)` without loading geometry payloads into RAM.
+        Returns list of `[icao, n_paths, n_rwys, n_prk]`.
+        """
+        out = []
+        try:
+            sz_f = os.path.getsize(bgl_path)
+            if sz_f < 56 or sz_f > 80_000_000:
+                return out
+            with open(bgl_path, "rb") as f:
+                hdr56 = f.read(56)
+                if len(hdr56) < 56:
+                    return out
+                magic, _, hdr_sz = struct.unpack_from("<HHI", hdr56, 0)
+                if magic != 0x0201 or hdr_sz < 24 or hdr_sz > 256:
+                    return out
+                num_sec = struct.unpack_from("<I", hdr56, 20)[0]
+                if num_sec == 0 or num_sec > 256:
+                    return out
+                f.seek(hdr_sz)
+                sec_table = f.read(num_sec * 20)
+                apt_secs = []
+                for s_i in range(len(sec_table) // 20):
+                    st, su, sc, fso, _ = struct.unpack_from("<IIIII", sec_table, s_i * 20)
+                    if st == 0x0003 and sc > 0 and fso < sz_f:
+                        apt_secs.append((su, sc, fso))
+                if not apt_secs:
+                    return out
+
+                for su, sc, fso in apt_secs:
+                    sub_sz = 16 if (((su & 0x10000) >> 16) == 0) else 20
+                    f.seek(fso)
+                    sub_tbl = f.read(sc * sub_sz)
+                    for k in range(len(sub_tbl) // sub_sz):
+                        base = k * sub_sz
+                        rec_off = struct.unpack_from("<I", sub_tbl, base + (8 if sub_sz == 16 else 12))[0]
+                        rec_sz = struct.unpack_from("<I", sub_tbl, base + (12 if sub_sz == 16 else 16))[0]
+                        if rec_off < hdr_sz or rec_off + 48 > sz_f:
+                            continue
+                        rpos = rec_off
+                        end_r = min(sz_f, rec_off + rec_sz)
+                        while rpos + 48 <= end_r:
+                            f.seek(rpos)
+                            rhdr = f.read(min(104, end_r - rpos))
+                            if len(rhdr) < 6:
+                                break
+                            rid, rsz = struct.unpack_from("<HI", rhdr, 0)
+                            if rsz < 6 or rpos + rsz > end_r:
+                                break
+                            if rid in (0x003C, 0x0055, 0x0056, 0x0113) and rsz >= 48:
+                                # Determine exact header length by walking 8-byte subrecord headers
+                                f.seek(rpos)
+                                rec_buf = f.read(rsz)
+                                hdr_len = None
+                                for hl in (68, 92, 60, 56, 64, 72, 80, 88, 96, 48, 44):
+                                    if hl > rsz:
+                                        continue
+                                    sp = hl
+                                    ok = True
+                                    while sp + 6 <= rsz:
+                                        _, ssz = struct.unpack_from("<HI", rec_buf, sp)
+                                        if ssz < 6 or sp + ssz > rsz:
+                                            ok = False
+                                            break
+                                        sp += ssz
+                                    if ok and sp == rsz:
+                                        hdr_len = hl
+                                        break
+                                if hdr_len is not None:
+                                    if rid == 0x0113 and hdr_len >= 80:
+                                        icao = _bgl_decode_icao(struct.unpack_from("<I", rec_buf, 76)[0], 6)
+                                    elif hdr_len >= 44:
+                                        icao = _bgl_decode_icao(struct.unpack_from("<I", rec_buf, 40)[0], 5)
+                                    else:
+                                        icao = ""
+                                    if 3 <= len(icao) <= 4 and icao.isalnum():
+                                        n_rw, n_pa, n_pk = 0, 0, 0
+                                        sp = hdr_len
+                                        while sp + 6 <= rsz:
+                                            sid, ssz = struct.unpack_from("<HI", rec_buf, sp)
+                                            if sid in (0x0004, 0x00CE):
+                                                n_rw += 1
+                                            elif sid in (0x001C, 0x0030, 0x0041, 0x00D4) and ssz >= 8:
+                                                n_pa += struct.unpack_from("<H", rec_buf, sp + 6)[0]
+                                            elif sid in (0x001B, 0x003D, 0x00E7) and ssz >= 8:
+                                                n_pk += struct.unpack_from("<H", rec_buf, sp + 6)[0]
+                                            sp += ssz
+                                        if n_pa > 0 or n_rw > 0 or n_pk > 0:
+                                            out.append([icao.upper(), int(n_pa), int(n_rw), int(n_pk)])
+                            rpos += rsz
+        except Exception:
+            return out
+        return out
+
+    def _ensure_bgl_index_loaded(self):
+        if self._bgl_index_loaded:
+            return
+        with self._bgl_index_lock:
+            if self._bgl_index_loaded:
+                return
+            idx_dir = os.path.join(self.cache_dir, "cache") if getattr(self, "cache_dir", None) else "cache"
+            idx_file = os.path.join(idx_dir, "bgl_surface_index_v1.json")
+            cached_files = {}
+            if os.path.isfile(idx_file):
+                try:
+                    with open(idx_file, "r", encoding="utf-8") as f:
+                        d = json.load(f)
+                    if isinstance(d, dict) and isinstance(d.get("files"), dict):
+                        cached_files = d["files"]
+                except Exception:
+                    cached_files = {}
+
+            roots = self._discover_msfs_package_dirs()
+            new_files = {}
+            dirty = False
+            bgl_candidates = []
+
+            asobo_skip = ("fs-base-nav", "fs-base-ai-traffic", "asobo-modellib", "microsoft-modellib")
+
+            def _collect_pkg(pkg_dir, pkg_name, is_community, layer_prio=0):
+                nl = pkg_name.lower()
+                if nl.endswith(".disabled") or nl in ("gatefinder-ingame-panel", "wildbill75-gatefinder"):
+                    return
+                if any(nl.startswith(p) for p in asobo_skip):
+                    return
+                layout_p = os.path.join(pkg_dir, "layout.json")
+                if os.path.isfile(layout_p):
+                    try:
+                        with open(layout_p, "r", encoding="utf-8", errors="ignore") as lf:
+                            ld = json.load(lf)
+                        for ent in (ld.get("content") or ()):
+                            rel = ent.get("path") or ""
+                            rl = rel.lower()
+                            if rl.endswith(".bgl") and not any(tok in rl for tok in _BGL_SKIP_NAME_TOKENS):
+                                fp = os.path.join(pkg_dir, rel.replace("/", os.sep))
+                                if os.path.isfile(fp):
+                                    bgl_candidates.append((fp, is_community, layer_prio, nl))
+                        return
+                    except Exception:
+                        pass
+                for dp, _, fns in os.walk(pkg_dir):
+                    for fn in fns:
+                        fl = fn.lower()
+                        if fl.endswith(".bgl") and not any(tok in fl for tok in _BGL_SKIP_NAME_TOKENS):
+                            bgl_candidates.append((os.path.join(dp, fn), is_community, layer_prio, nl))
+
+            for r_dir in roots:
+                r_base = os.path.basename(r_dir).lower()
+                is_comm = r_base.startswith("community") or ("official" not in r_base and "streamed" not in r_base)
+                if r_base == "community2024":
+                    l_prio = 4
+                elif r_base.startswith("community") or is_comm:
+                    l_prio = 3
+                elif "streamed" in r_base:
+                    l_prio = 2
+                elif "2024" in r_base:
+                    l_prio = 1
+                else:
+                    l_prio = 0
+                try:
+                    for item in os.listdir(r_dir):
+                        fp_i = os.path.join(r_dir, item)
+                        if not os.path.isdir(fp_i):
+                            continue
+                        if item.lower() in ("onestore", "steam"):
+                            for sub_i in os.listdir(fp_i):
+                                sfp = os.path.join(fp_i, sub_i)
+                                if os.path.isdir(sfp):
+                                    _collect_pkg(sfp, sub_i, False, l_prio)
+                        else:
+                            _collect_pkg(fp_i, item, is_comm, l_prio)
+                except Exception:
+                    pass
+
+            by_icao = {}
+            for bgl_p, is_comm, l_prio, pkg_nl in bgl_candidates:
+                try:
+                    st = os.stat(bgl_p)
+                except Exception:
+                    continue
+                norm_k = os.path.normcase(os.path.abspath(bgl_p))
+                mtime_i = int(st.st_mtime)
+                sz_i = int(st.st_size)
+                prev = cached_files.get(norm_k)
+                if isinstance(prev, list) and len(prev) == 3 and prev[0] == mtime_i and prev[1] == sz_i:
+                    recs = prev[2]
+                else:
+                    recs = self._scan_single_bgl_header_icaos(bgl_p)
+                    dirty = True
+                new_files[norm_k] = [mtime_i, sz_i, recs]
+                for icao_c, n_pa, n_rw, n_pk in recs:
+                    sig = f"{os.path.basename(bgl_p)}:{mtime_i}:{sz_i}"
+                    by_icao.setdefault(icao_c, []).append({
+                        "path": bgl_p,
+                        "n_paths": int(n_pa),
+                        "n_rwys": int(n_rw),
+                        "n_prk": int(n_pk),
+                        "is_community": bool(is_comm),
+                        "layer_prio": int(l_prio),
+                        "pkg": pkg_nl,
+                        "sig": sig,
+                    })
+
+            for ic_k, lst in by_icao.items():
+                lst.sort(key=lambda x: (1 if x["is_community"] else 0, x.get("layer_prio", 0), 1 if x["n_paths"] >= 6 else 0, x["n_paths"], x["n_rwys"], x["n_prk"]), reverse=True)
+
+            self._bgl_by_icao = by_icao
+            self._bgl_index_loaded = True
+            if dirty:
+                try:
+                    os.makedirs(idx_dir, exist_ok=True)
+                    with open(idx_file, "w", encoding="utf-8") as wf:
+                        json.dump({"v": 1, "files": new_files}, wf)
+                except Exception:
+                    pass
+
+    def _get_best_bgl_entry(self, icao, community_only=False):
+        self._ensure_bgl_index_loaded()
+        icao_u = str(icao or "").strip().upper()
+        for ent in (self._bgl_by_icao.get(icao_u) or ()):
+            if community_only and not ent.get("is_community"):
+                continue
+            if ent.get("n_paths", 0) >= 6 and ent.get("n_rwys", 0) >= 1:
+                return ent
+        return None
+
+    def parse_msfs_bgl_parkings_only(self, bgl_path, target_icao):
+        """
+        Decodes 100% of TAXI_PARKING records (0x00E7 / 0x003D / 0x001B) for `target_icao`
+        across ALL airport records inside `bgl_path` (including apron-expansion / World Update /
+        GA patch BGLs with 0 runways or < 6 taxi paths).
+        Preserves ALL RAMP_GA*, RAMP_CARGO, RAMP_MIL_*, GATE_*, DOCK_GA, FUEL stands (excluding
+        only ptype == 13 ground vehicles).
+        Returns `(stands_list, has_delete_all_parkings)`.
+        """
+        target_u = str(target_icao or "").strip().upper()
+        if not target_u or not bgl_path or not os.path.isfile(bgl_path):
+            return [], False
+        try:
+            with open(bgl_path, "rb") as f:
+                data = f.read()
+        except Exception:
+            return [], False
+        if len(data) < 56:
+            return [], False
+        magic, _, hdr_sz = struct.unpack_from("<HHI", data, 0)
+        if magic != 0x0201 or hdr_sz < 24 or hdr_sz > 256:
+            return [], False
+        num_sec = struct.unpack_from("<I", data, 20)[0]
+
+        stands = []
+        has_delete_all = False
+        for s_i in range(min(num_sec, 256)):
+            sec_off = hdr_sz + s_i * 20
+            if sec_off + 20 > len(data):
+                break
+            st, su, sc, fso, _ = struct.unpack_from("<IIIII", data, sec_off)
+            if st != 0x0003:
+                continue
+            sub_sz = 16 if (((su & 0x10000) >> 16) == 0) else 20
+            for k in range(sc):
+                pos = fso + k * sub_sz
+                if pos + sub_sz > len(data):
+                    break
+                rec_off = struct.unpack_from("<I", data, pos + (8 if sub_sz == 16 else 12))[0]
+                rec_sz = struct.unpack_from("<I", data, pos + (12 if sub_sz == 16 else 16))[0]
+                rpos = rec_off
+                end_r = min(len(data), rec_off + rec_sz)
+                while rpos + 48 <= end_r:
+                    rid, rsz = struct.unpack_from("<HI", data, rpos)
+                    if rsz < 6 or rpos + rsz > end_r:
+                        break
+                    if rid in (0x003C, 0x0055, 0x0056, 0x0113):
+                        hdr_len = None
+                        for hl in (68, 92, 60, 56, 64, 72, 80, 88, 96, 48, 44):
+                            if hl > rsz:
+                                continue
+                            sp = rpos + hl
+                            ok = True
+                            while sp + 6 <= rpos + rsz:
+                                _, ssz = struct.unpack_from("<HI", data, sp)
+                                if ssz < 6 or sp + ssz > rpos + rsz:
+                                    ok = False
+                                    break
+                                sp += ssz
+                            if ok and sp == rpos + rsz:
+                                hdr_len = hl
+                                break
+                        if hdr_len is not None:
+                            if rid == 0x0113 and hdr_len >= 80:
+                                rec_icao = _bgl_decode_icao(struct.unpack_from("<I", data, rpos + 76)[0], 6)
+                            elif hdr_len >= 44:
+                                rec_icao = _bgl_decode_icao(struct.unpack_from("<I", data, rpos + 40)[0], 5)
+                            else:
+                                rec_icao = ""
+                            if rec_icao.upper() == target_u:
+                                sp = rpos + hdr_len
+                                rec_end = rpos + rsz
+                                while sp + 6 <= rec_end:
+                                    sid, ssz = struct.unpack_from("<HI", data, sp)
+                                    sub_end = sp + ssz
+                                    if sid == 0x0033 and ssz >= 10:
+                                        del_flags = struct.unpack_from("<I", data, sp + 6)[0]
+                                        # Bit 7 = deleteAllTaxiways (in MSFS BGL, deletes base taxi/parking graph)
+                                        if del_flags & 0x0080:
+                                            has_delete_all = True
+                                    elif sid in (0x00E7, 0x003D, 0x001B) and ssz >= 8:
+                                        cnt = struct.unpack_from("<H", data, sp + 6)[0]
+                                        po = sp + 8
+                                        base_sz = 56 if sid == 0x00E7 else (36 if sid == 0x003D else 32)
+                                        for _ in range(cnt):
+                                            if po + base_sz > sub_end:
+                                                break
+                                            dw0 = struct.unpack_from("<I", data, po)[0]
+                                            name_idx = dw0 & 0x3F
+                                            ptype = (dw0 >> 8) & 0x0F
+                                            number = (dw0 >> 12) & 0xFFF
+                                            n_al = (dw0 >> 24) & 0xFF
+                                            rad, hdg = struct.unpack_from("<ff", data, po + 4)
+                                            lon_off = 28 if sid in (0x00E7, 0x003D) else 24
+                                            plon = _bgl_lon(struct.unpack_from("<I", data, po + lon_off)[0])
+                                            plat = _bgl_lat(struct.unpack_from("<I", data, po + lon_off + 4)[0])
+                                            sfx_idx = data[po + 37] if sid == 0x00E7 else 0
+                                            als = []
+                                            for a_i in range(n_al):
+                                                ao = po + base_sz + a_i * 4
+                                                if ao + 4 <= sub_end:
+                                                    ac = data[ao:ao + 4].decode("ascii", errors="ignore").split("\x00", 1)[0].strip().upper()
+                                                    if ac:
+                                                        als.append(ac)
+                                            slot = _bgl_stand_from_entry(name_idx, sfx_idx, number, ptype, rad, hdg, plat, plon, als)
+                                            if slot and not slot.get("is_vehicle"):
+                                                stands.append({kk: vv for kk, vv in slot.items() if not kk.startswith("_")})
+                                            po += base_sz + 4 * n_al
+                                    sp = sub_end
+                    rpos += rsz
+        return stands, has_delete_all
+
+    def collect_all_bgl_parkings_for_icao(self, icao, community_only=False):
+        """
+        Merges 100% of TAXI_PARKING stands across ALL active BGL layers for `icao`
+        (Official base -> World Updates / StreamedPackages -> Community -> Community2024),
+        including additive apron/GA patch BGLs (0 runways or < 6 taxi paths).
+        Higher-priority layers replace lower-package stands when `DELETE_AIRPORT(deleteAllTaxiways)`
+        is declared with >= 3 stands, and otherwise merge additively while overriding duplicates within <= 15m.
+        """
+        self._ensure_bgl_index_loaded()
+        icao_u = str(icao or "").strip().upper()
+        entries = [
+            e for e in (self._bgl_by_icao.get(icao_u) or ())
+            if int(e.get("n_prk") or 0) > 0 and (not community_only or e.get("is_community"))
+        ]
+        if not entries:
+            return []
+
+        # Sort bottom-to-top: lowest layer_prio first, highest layer_prio last
+        ordered = sorted(
+            entries,
+            key=lambda x: (
+                int(x.get("layer_prio", 3 if x.get("is_community") else 0)),
+                1 if x.get("is_community") else 0,
+                str(x.get("pkg") or ""),
+                int(x.get("n_paths", 0)),
+            ),
+        )
+
+        merged = []  # list of (stand_dict, pkg_name)
+        seen_paths = set()
+        for ent in ordered:
+            bp = ent.get("path") or ""
+            norm_bp = os.path.normcase(os.path.abspath(bp)) if bp else ""
+            if not norm_bp or norm_bp in seen_paths or not os.path.isfile(bp):
+                continue
+            seen_paths.add(norm_bp)
+            layer_stands, del_all = self.parse_msfs_bgl_parkings_only(bp, icao_u)
+            if not layer_stands:
+                continue
+            pkg_cur = str(ent.get("pkg") or "")
+            if del_all and len(layer_stands) >= 3 and merged:
+                # Replace stands from lower-priority packages while preserving additive BGLs in the SAME package
+                merged = [(s, p) for (s, p) in merged if p == pkg_cur]
+            for st in layer_stands:
+                slat, slon = st.get("lat"), st.get("lon")
+                if slat is None or slon is None:
+                    continue
+                s_id_key = (st.get("name_idx"), st.get("number"), st.get("suffix"))
+                replaced_idx = None
+                for idx_m, (ex_st, _) in enumerate(merged):
+                    d_m = haversine_m(float(slat), float(slon), float(ex_st["lat"]), float(ex_st["lon"]))
+                    ex_key = (ex_st.get("name_idx"), ex_st.get("number"), ex_st.get("suffix"))
+                    if d_m <= 15.0 or (s_id_key == ex_key and d_m <= 80.0):
+                        replaced_idx = idx_m
+                        break
+                if replaced_idx is not None:
+                    merged[replaced_idx] = (st, pkg_cur)
+                else:
+                    merged.append((st, pkg_cur))
+        return [s for (s, _) in merged]
+
+    def parse_msfs_bgl_airport(self, bgl_path, target_icao):
+        """
+        Parses full native MSFS 2020 (`0x0056`) / MSFS 2024 (`0x0113`) / FSX (`0x003C`)
+        BGL Airport records (`RUNWAY`, `TAXI_POINT`, `TAXI_NAME`, `TAXI_PARKING`, `TAXI_PATH`,
+        and `APRON`) directly from an unencrypted `.bgl` file into Lido vector chart structures.
+        """
+        target_u = str(target_icao or "").strip().upper()
+        if not target_u or not bgl_path or not os.path.isfile(bgl_path):
+            return None
+        try:
+            with open(bgl_path, "rb") as f:
+                data = f.read()
+        except Exception:
+            return None
+        if len(data) < 56:
+            return None
+        magic, _, hdr_sz = struct.unpack_from("<HHI", data, 0)
+        if magic != 0x0201 or hdr_sz < 24 or hdr_sz > 256:
+            return None
+        num_sec = struct.unpack_from("<I", data, 20)[0]
+
+        best_parsed = None
+        best_path_cnt = -1
+
+        for s_i in range(min(num_sec, 256)):
+            sec_off = hdr_sz + s_i * 20
+            if sec_off + 20 > len(data):
+                break
+            st, su, sc, fso, _ = struct.unpack_from("<IIIII", data, sec_off)
+            if st != 0x0003:
+                continue
+            sub_sz = 16 if (((su & 0x10000) >> 16) == 0) else 20
+            for k in range(sc):
+                pos = fso + k * sub_sz
+                if pos + sub_sz > len(data):
+                    break
+                rec_off = struct.unpack_from("<I", data, pos + (8 if sub_sz == 16 else 12))[0]
+                rec_sz = struct.unpack_from("<I", data, pos + (12 if sub_sz == 16 else 16))[0]
+                rpos = rec_off
+                end_r = min(len(data), rec_off + rec_sz)
+                while rpos + 48 <= end_r:
+                    rid, rsz = struct.unpack_from("<HI", data, rpos)
+                    if rsz < 6 or rpos + rsz > end_r:
+                        break
+                    if rid in (0x003C, 0x0055, 0x0056, 0x0113):
+                        hdr_len = None
+                        for hl in (68, 92, 60, 56, 64, 72, 80, 88, 96, 48, 44):
+                            if hl > rsz:
+                                continue
+                            sp = rpos + hl
+                            ok = True
+                            while sp + 6 <= rpos + rsz:
+                                _, ssz = struct.unpack_from("<HI", data, sp)
+                                if ssz < 6 or sp + ssz > rpos + rsz:
+                                    ok = False
+                                    break
+                                sp += ssz
+                            if ok and sp == rpos + rsz:
+                                hdr_len = hl
+                                break
+                        if hdr_len is not None:
+                            if rid == 0x0113 and hdr_len >= 80:
+                                rec_icao = _bgl_decode_icao(struct.unpack_from("<I", data, rpos + 76)[0], 6)
+                            elif hdr_len >= 44:
+                                rec_icao = _bgl_decode_icao(struct.unpack_from("<I", data, rpos + 40)[0], 5)
+                            else:
+                                rec_icao = ""
+                            if rec_icao.upper() == target_u:
+                                apt_lon = _bgl_lon(struct.unpack_from("<I", data, rpos + 12)[0])
+                                apt_lat = _bgl_lat(struct.unpack_from("<I", data, rpos + 16)[0])
+                                raw_rwys = []
+                                water_rwys = []
+                                taxi_pts = []
+                                taxi_names = []
+                                parking_slots = []
+                                raw_paths = []
+                                bgl_aprons = []
+
+                                sp = rpos + hdr_len
+                                rec_end = rpos + rsz
+                                while sp + 6 <= rec_end:
+                                    sid, ssz = struct.unpack_from("<HI", data, sp)
+                                    sub_end = sp + ssz
+                                    if sid in (0x0004, 0x00CE) and ssz >= 44:
+                                        surf = struct.unpack_from("<H", data, sp + 6)[0] & 0x00FF
+                                        pnum, pdes, snum, sdes = struct.unpack_from("<BBBB", data, sp + 8)
+                                        rlon = _bgl_lon(struct.unpack_from("<I", data, sp + 20)[0])
+                                        rlat = _bgl_lat(struct.unpack_from("<I", data, sp + 24)[0])
+                                        rlen, rwid, rhdg = struct.unpack_from("<fff", data, sp + 32)
+                                        if rlen >= 250.0 and -90.0 <= rlat <= 90.0 and -180.0 <= rlon <= 180.0:
+                                            half_m = float(rlen) * 0.5
+                                            rad_h = math.radians(float(rhdg))
+                                            cos_l = max(0.1, math.cos(math.radians(rlat)))
+                                            dlat = (half_m * math.cos(rad_h)) / 111320.0
+                                            dlon = (half_m * math.sin(rad_h)) / (111320.0 * cos_l)
+                                            p1 = [round(rlat - dlat, 6), round(rlon - dlon, 6)]
+                                            p2 = [round(rlat + dlat, 6), round(rlon + dlon, 6)]
+                                            id1 = f"{int(pnum):02d}{_BGL_RWY_DESIGNATORS.get(int(pdes), '')}" if 1 <= int(pnum) <= 36 else ""
+                                            id2 = f"{int(snum):02d}{_BGL_RWY_DESIGNATORS.get(int(sdes), '')}" if 1 <= int(snum) <= 36 else ""
+                                            ref_s = f"{id1}/{id2}".strip("/") or "RWY"
+                                            r_obj = {
+                                                "ref": ref_s,
+                                                "points": [p1, p2],
+                                                "length_m": round(float(rlen), 1),
+                                                "width": round(max(18.0, float(rwid)), 1),
+                                                "ends": self._compute_runway_ends(ref_s, [p1, p2]),
+                                            }
+                                            if pdes == 4 or sdes == 4 or surf == 254:
+                                                water_rwys.append(r_obj)
+                                            else:
+                                                raw_rwys.append(r_obj)
+
+                                    elif sid in (0x001A, 0x00AC) and ssz >= 8:
+                                        cnt = struct.unpack_from("<H", data, sp + 6)[0]
+                                        if cnt > 0:
+                                            stride = (ssz - 8) // cnt
+                                            if stride >= 12:
+                                                for idx_pt in range(cnt):
+                                                    po = sp + 8 + idx_pt * stride
+                                                    pt_type = data[po]
+                                                    plon = _bgl_lon(struct.unpack_from("<I", data, po + 4)[0])
+                                                    plat = _bgl_lat(struct.unpack_from("<I", data, po + 8)[0])
+                                                    taxi_pts.append((round(plat, 6), round(plon, 6), int(pt_type)))
+
+                                    elif sid == 0x001D and ssz >= 8:
+                                        cnt = struct.unpack_from("<H", data, sp + 6)[0]
+                                        for idx_nm in range(cnt):
+                                            no = sp + 8 + idx_nm * 8
+                                            if no + 8 <= sub_end:
+                                                nm = data[no:no + 8].decode("ascii", errors="ignore").split("\x00", 1)[0].strip().upper()
+                                                nm = re.sub(r"\s+", " ", nm)
+                                                taxi_names.append(nm)
+
+                                    elif sid in (0x00E7, 0x003D, 0x001B) and ssz >= 8:
+                                        cnt = struct.unpack_from("<H", data, sp + 6)[0]
+                                        po = sp + 8
+                                        base_sz = 56 if sid == 0x00E7 else (36 if sid == 0x003D else 32)
+                                        for _ in range(cnt):
+                                            if po + base_sz > sub_end:
+                                                break
+                                            dw0 = struct.unpack_from("<I", data, po)[0]
+                                            name_idx = dw0 & 0x3F
+                                            ptype = (dw0 >> 8) & 0x0F
+                                            number = (dw0 >> 12) & 0xFFF
+                                            n_al = (dw0 >> 24) & 0xFF
+                                            rad, hdg = struct.unpack_from("<ff", data, po + 4)
+                                            lon_off = 28 if sid in (0x00E7, 0x003D) else 24
+                                            plon = _bgl_lon(struct.unpack_from("<I", data, po + lon_off)[0])
+                                            plat = _bgl_lat(struct.unpack_from("<I", data, po + lon_off + 4)[0])
+                                            sfx_idx = data[po + 37] if sid == 0x00E7 else 0
+                                            als = []
+                                            for a_i in range(n_al):
+                                                ao = po + base_sz + a_i * 4
+                                                if ao + 4 <= sub_end:
+                                                    ac = data[ao:ao + 4].decode("ascii", errors="ignore").split("\x00", 1)[0].strip().upper()
+                                                    if ac:
+                                                        als.append(ac)
+                                            parking_slots.append(_bgl_stand_from_entry(name_idx, sfx_idx, number, ptype, rad, hdg, plat, plon, als))
+                                            po += base_sz + 4 * n_al
+
+                                    elif sid == 0x00D4 and ssz >= 8:
+                                        cnt = struct.unpack_from("<H", data, sp + 6)[0]
+                                        po = sp + 8
+                                        for _ in range(cnt):
+                                            if po + 48 > sub_end:
+                                                break
+                                            st_i = struct.unpack_from("<H", data, po)[0]
+                                            p_type = data[po + 4] & 0x0F
+                                            nm_i = data[po + 5]
+                                            wid = struct.unpack_from("<f", data, po + 8)[0]
+                                            end_i = struct.unpack_from("<H", data, po + 46)[0]
+                                            raw_paths.append((p_type, st_i, end_i, nm_i, wid))
+                                            po += 48
+                                            while po + 6 <= sub_end:
+                                                xid, xsz = struct.unpack_from("<HI", data, po)
+                                                if xid in (0x00D5, 0x00D6, 0x00D7, 0x0114, 0x0115) and 8 <= xsz <= 1024 and po + xsz <= sub_end:
+                                                    po += xsz
+                                                else:
+                                                    break
+
+                                    elif sid in (0x0041, 0x0030, 0x001C) and ssz >= 8:
+                                        cnt = struct.unpack_from("<H", data, sp + 6)[0]
+                                        if cnt > 0:
+                                            stride = (ssz - 8) // cnt
+                                            if stride >= 24:
+                                                for idx_p in range(cnt):
+                                                    po = sp + 8 + idx_p * stride
+                                                    st_i = struct.unpack_from("<H", data, po)[0]
+                                                    end_i = struct.unpack_from("<H", data, po + 2)[0] & 0x0FFF
+                                                    p_type = data[po + 4] & 0x0F
+                                                    nm_i = data[po + 5]
+                                                    wid = struct.unpack_from("<f", data, po + 8)[0]
+                                                    raw_paths.append((p_type, st_i, end_i, nm_i, wid))
+
+                                    elif sid == 0x00D0 and ssz >= 64:
+                                        v_cnt, t_cnt = struct.unpack_from("<HH", data, sp + 48)
+                                        if v_cnt >= 4 and 52 + v_cnt * 8 + t_cnt * 6 <= ssz + 2:
+                                            ap_pts = []
+                                            for v_i in range(v_cnt):
+                                                vo = sp + 52 + v_i * 8
+                                                vlon = _bgl_lon(struct.unpack_from("<I", data, vo)[0])
+                                                vlat = _bgl_lat(struct.unpack_from("<I", data, vo + 4)[0])
+                                                ap_pts.append([round(vlat, 6), round(vlon, 6)])
+                                            if len(ap_pts) >= 4:
+                                                if ap_pts[0] != ap_pts[-1]:
+                                                    ap_pts.append(ap_pts[0])
+                                                sx_a = 111320.0 * max(0.15, math.cos(math.radians(ap_pts[0][0])))
+                                                area2 = 0.0
+                                                for k_a in range(len(ap_pts) - 1):
+                                                    x1 = (ap_pts[k_a][1] - ap_pts[0][1]) * sx_a
+                                                    y1 = (ap_pts[k_a][0] - ap_pts[0][0]) * 111320.0
+                                                    x2 = (ap_pts[k_a + 1][1] - ap_pts[0][1]) * sx_a
+                                                    y2 = (ap_pts[k_a + 1][0] - ap_pts[0][0]) * 111320.0
+                                                    area2 += (x1 * y2 - x2 * y1)
+                                                if 0.5 * abs(area2) >= 2200.0:
+                                                    bgl_aprons.append({"name": "", "points": ap_pts})
+
+                                    sp = sub_end
+
+                                rwys_final = raw_rwys if raw_rwys else water_rwys
+                                long_rwys = [r for r in rwys_final if r["length_m"] >= 1100.0]
+                                if long_rwys:
+                                    rwys_final = long_rwys
+
+                                valid_aircraft_paths = [
+                                    p for p in raw_paths
+                                    if p[0] in (1, 3, 4)
+                                ]
+                                if len(valid_aircraft_paths) > best_path_cnt and rwys_final:
+                                    best_path_cnt = len(valid_aircraft_paths)
+                                    best_parsed = (apt_lat, apt_lon, rwys_final, taxi_pts, taxi_names, parking_slots, raw_paths, bgl_aprons)
+                    rpos += rsz
+
+        if best_parsed is None or best_path_cnt < 6:
+            return None
+
+        apt_lat, apt_lon, rwys_final, taxi_pts, taxi_names, parking_slots, raw_paths, bgl_aprons = best_parsed
+
+        # Deduplicate stand names cleanly (commercial gates take precedence over GA/fuel boxes)
+        stands_out = []
+        seen_canon = set()
+        indexed_stands = [None] * len(parking_slots)
+        order_indices = sorted(
+            range(len(parking_slots)),
+            key=lambda i: (
+                1 if (parking_slots[i] or {}).get("is_vehicle") else 0,
+                1 if (parking_slots[i] or {}).get("is_fuel_box") else 0,
+                1 if (parking_slots[i] or {}).get("is_ga") else 0,
+                i,
+            ),
+        )
+        for idx_s in order_indices:
+            slot = parking_slots[idx_s]
+            if not slot or slot.get("is_vehicle"):
+                continue
+            st_copy = {k: v for k, v in slot.items() if not k.startswith("_")}
+            ref_s = st_copy["ref"]
+            canon = self._canon_stand_ref(ref_s)
+            if canon in seen_canon:
+                if slot.get("is_fuel_box"):
+                    ref_s = f"FUEL {ref_s}"
+                elif slot.get("_pfx") == "PARKING":
+                    ref_s = f"P{ref_s}"
+                else:
+                    suf_n = 2
+                    while self._canon_stand_ref(f"{ref_s}_{suf_n}") in seen_canon:
+                        suf_n += 1
+                    ref_s = f"{ref_s}_{suf_n}"
+                canon = self._canon_stand_ref(ref_s)
+                if canon in seen_canon:
+                    continue
+                st_copy["ref"] = ref_s
+                st_copy["name"] = ref_s
+            seen_canon.add(canon)
+            indexed_stands[idx_s] = st_copy
+            stands_out.append(st_copy)
+
+        # Build taxiway edges & holding points from BGL TAXI_PATH + TAXI_POINT
+        n_tpts = len(taxi_pts)
+        pt_ref_votes = {}
+        raw_edges = []  # (u_key, v_key, p_u, p_v, ref, tw_type, is_leadin)
+        for p_type, st_i, end_i, nm_i, _ in raw_paths:
+            if p_type in (5, 6):  # Skip CLOSED (5) and VEHICLE (6)
+                continue
+            ref_str = taxi_names[nm_i] if (0 <= nm_i < len(taxi_names) and p_type != 2) else ""
+            if ref_str in ("NONE", "NULL"):
+                ref_str = ""
+            if p_type in (1, 4):
+                if 0 <= st_i < n_tpts and 0 <= end_i < n_tpts and st_i != end_i:
+                    pa = [taxi_pts[st_i][0], taxi_pts[st_i][1]]
+                    pb = [taxi_pts[end_i][0], taxi_pts[end_i][1]]
+                    if haversine_m(pa[0], pa[1], pb[0], pb[1]) >= 0.3:
+                        tw_t = "taxiway" if (p_type == 1 or ref_str) else "taxilane"
+                        raw_edges.append((("P", st_i), ("P", end_i), pa, pb, ref_str, tw_t, False))
+                        if ref_str:
+                            pt_ref_votes.setdefault(st_i, []).append(ref_str)
+                            pt_ref_votes.setdefault(end_i, []).append(ref_str)
+            elif p_type == 3:
+                if 0 <= st_i < n_tpts and 0 <= end_i < len(indexed_stands) and indexed_stands[end_i] is not None:
+                    pa = [taxi_pts[st_i][0], taxi_pts[st_i][1]]
+                    st_obj = indexed_stands[end_i]
+                    pb = [st_obj["lat"], st_obj["lon"]]
+                    if haversine_m(pa[0], pa[1], pb[0], pb[1]) >= 0.3:
+                        raw_edges.append((("P", st_i), ("S", end_i), pa, pb, "", "taxilane", True))
+
+        if not raw_edges:
+            return None
+
+        # Merge consecutive degree-2 edges sharing identical (ref, tw_type, is_leadin) into compact Lido polylines
+        node_pos = {}
+        group_adj = {}
+        for u_k, v_k, pa, pb, ref_s, tw_t, is_ld in raw_edges:
+            node_pos[u_k] = pa
+            node_pos[v_k] = pb
+            gk = (ref_s, tw_t, is_ld)
+            g_map = group_adj.setdefault(gk, {})
+            g_map.setdefault(u_k, []).append(v_k)
+            g_map.setdefault(v_k, []).append(u_k)
+
+        taxiways_out = []
+        for (ref_s, tw_t, is_ld), g_map in group_adj.items():
+            visited_e = set()
+            # Start chains from degree != 2 nodes first, then any remaining closed loops
+            seeds = [nk for nk, nbs in g_map.items() if len(nbs) != 2] + list(g_map.keys())
+            for s_node in seeds:
+                for nb in g_map.get(s_node, ()):
+                    ek = (s_node, nb) if s_node < nb else (nb, s_node)
+                    if ek in visited_e:
+                        continue
+                    visited_e.add(ek)
+                    chain = [s_node, nb]
+                    cur = nb
+                    prev = s_node
+                    while len(g_map.get(cur, ())) == 2:
+                        nxt = g_map[cur][0] if g_map[cur][1] == prev else g_map[cur][1]
+                        ek2 = (cur, nxt) if cur < nxt else (nxt, cur)
+                        if ek2 in visited_e:
+                            break
+                        visited_e.add(ek2)
+                        chain.append(nxt)
+                        prev, cur = cur, nxt
+                    if is_ld and chain[0][0] == "S" and chain[-1][0] == "P":
+                        chain.reverse()
+                    pts_poly = [node_pos[nk] for nk in chain]
+                    tw_obj = {"ref": ref_s, "type": tw_t, "points": pts_poly}
+                    if is_ld:
+                        tw_obj["is_stand_leadin"] = True
+                    taxiways_out.append(tw_obj)
+
+        holding_points_out = []
+        for idx_pt, (plat, plon, pt_type) in enumerate(taxi_pts):
+            if pt_type in (2, 4, 5, 6):
+                votes = pt_ref_votes.get(idx_pt) or []
+                hp_ref = votes[0] if votes else ""
+                holding_points_out.append({"ref": hp_ref, "lat": plat, "lon": plon})
+
+        rwy_ids = []
+        for rwy in sorted(rwys_final, key=lambda r: -r.get("length_m", 0)):
+            for end_id in (rwy.get("ends") or {}).keys():
+                if end_id not in rwy_ids:
+                    rwy_ids.append(end_id)
+
+        all_lats = [p[0] for r in rwys_final for p in r["points"]] + [p[0] for t in taxiways_out for p in t["points"]]
+        all_lons = [p[1] for r in rwys_final for p in r["points"]] + [p[1] for t in taxiways_out for p in t["points"]]
+        min_la, max_la = (min(all_lats), max(all_lats)) if all_lats else (apt_lat - 0.015, apt_lat + 0.015)
+        min_lo, max_lo = (min(all_lons), max(all_lons)) if all_lons else (apt_lon - 0.02, apt_lon + 0.02)
+
+        return {
+            "icao": target_u,
+            "source": "msfs_bgl",
+            "geom_v": 5,
+            "_deadend_pruned_v": 5,
+            "_chart_rev": 3,
+            "_bgl_stands_v": 3,
+            "full_rwy_extent": True,
+            "center_lat": round(0.5 * (min_la + max_la), 6),
+            "center_lon": round(0.5 * (min_lo + max_lo), 6),
+            "bbox": [round(min_la, 6), round(min_lo, 6), round(max_la, 6), round(max_lo, 6)],
+            "runways": rwys_final,
+            "available_runways": rwy_ids,
+            "taxiways": taxiways_out,
+            "aprons": bgl_aprons,
+            "terminals": [],
+            "holding_points": holding_points_out,
+            "stands": stands_out,
+            "osm_stands": [dict(s) for s in stands_out],
+        }
+
+    def _build_bgl_first_chart(self, icao, base_osm_chart=None, center_lat=None, center_lon=None, extra_stands=None, community_only=False, min_runways_req=1):
+        """
+        Attempts to build an authoritative BGL-first airport surface chart for `icao` from installed
+        MSFS BGL files (or live SimConnect Facility Data when MSFS is active), layering OSM `terminals`
+        and fallback `aprons` strictly for visual background rendering when BGL aprons are absent.
+        Returns None if no complete BGL taxiway network exists for `icao`.
+        """
+        icao_u = str(icao or "").strip().upper()
+        if not icao_u:
+            return None
+
+        bgl_chart = None
+        bgl_sig = ""
+        bgl_ent = self._get_best_bgl_entry(icao_u, community_only=community_only)
+        if bgl_ent:
+            bgl_chart = self.parse_msfs_bgl_airport(bgl_ent["path"], icao_u)
+            bgl_sig = bgl_ent["sig"]
+            if isinstance(bgl_chart, dict):
+                try:
+                    layered_stands = self.collect_all_bgl_parkings_for_icao(icao_u, community_only=community_only)
+                    if layered_stands:
+                        ex_st = list(bgl_chart.get("stands") or [])
+                        for lst in layered_stands:
+                            lla, llo = lst.get("lat"), lst.get("lon")
+                            if lla is None or llo is None:
+                                continue
+                            if not any(
+                                haversine_m(float(lla), float(llo), float(x["lat"]), float(x["lon"])) <= 14.0
+                                for x in ex_st
+                                if x.get("lat") is not None and x.get("lon") is not None
+                            ):
+                                ex_st.append(dict(lst))
+                        bgl_chart["stands"] = ex_st
+                except Exception:
+                    pass
+
+        if bgl_chart is None and not community_only and callable(self.bgl_geometry_provider):
+            try:
+                live_bgl = self.bgl_geometry_provider(icao_u)
+                if isinstance(live_bgl, dict) and live_bgl.get("taxiways") and live_bgl.get("runways"):
+                    bgl_chart = live_bgl
+                    bgl_sig = "simconnect_live_facility"
+            except Exception:
+                bgl_chart = None
+
+        if not bgl_chart or not bgl_chart.get("runways") or not bgl_chart.get("taxiways"):
+            return None
+
+        # Guard against tiny partial patch/helipad BGLs clobbering multi-runway commercial hubs
+        if len(bgl_chart.get("runways", [])) < min_runways_req:
+            return None
+        if isinstance(base_osm_chart, dict):
+            if base_osm_chart.get("runways"):
+                osm_long = [r for r in base_osm_chart["runways"] if float(r.get("length_m") or 0.0) >= 1100.0]
+                bgl_long = [r for r in bgl_chart["runways"] if float(r.get("length_m") or 0.0) >= 1100.0]
+                if osm_long and len(bgl_long) < len(osm_long):
+                    return None
+            osm_st_cnt = len(base_osm_chart.get("osm_stands") or base_osm_chart.get("stands") or ())
+            bgl_st_cnt = len(bgl_chart.get("stands") or ())
+            if osm_st_cnt >= 40 and bgl_st_cnt < max(5, int(osm_st_cnt * 0.25)):
+                return None
+            osm_tw_cnt = len(base_osm_chart.get("taxiways") or ())
+            bgl_tw_cnt = len(bgl_chart.get("taxiways") or ())
+            if osm_tw_cnt >= 30 and bgl_tw_cnt < max(8, int(osm_tw_cnt * 0.18)):
+                return None
+
+        # Fetch or reuse OSM visual background polygons (terminals, and aprons if BGL aprons are absent)
+        osm_bg = base_osm_chart if isinstance(base_osm_chart, dict) else None
+        if osm_bg is None:
+            c_la = bgl_chart.get("center_lat") or center_lat
+            c_lo = bgl_chart.get("center_lon") or center_lon
+            if c_la is not None and c_lo is not None:
+                try:
+                    s = round(float(c_la) - 0.045, 5)
+                    w = round(float(c_lo) - 0.060, 5)
+                    n = round(float(c_la) + 0.045, 5)
+                    e = round(float(c_lo) + 0.060, 5)
+                    bbox_s = f"({s},{w},{n},{e})"
+                    bg_q = (
+                        f'[out:json][timeout:4];('
+                        f'way["aeroway"="apron"]{bbox_s};'
+                        f'way["aeroway"="terminal"]{bbox_s};'
+                        f'way["building"="terminal"]{bbox_s};'
+                        f'way["building"="airport_terminal"]{bbox_s};'
+                        f'relation["aeroway"="terminal"]{bbox_s};'
+                        f'relation["building"="terminal"]{bbox_s};'
+                        f'relation["aeroway"="apron"]{bbox_s};'
+                        f');out body geom;'
+                    )
+                    import requests
+                    r_bg = requests.post(
+                        "https://overpass.private.coffee/api/interpreter",
+                        data={"data": bg_q},
+                        headers={"User-Agent": "GateFinderEFB/2.1"},
+                        timeout=3.5,
+                    )
+                    if r_bg.status_code == 200:
+                        d_bg = r_bg.json()
+                        if isinstance(d_bg, dict) and d_bg.get("elements"):
+                            osm_bg = self._parse_osm_geometry(icao_u, d_bg, c_la, c_lo, _skip_auto_heal=True)
+                except Exception:
+                    osm_bg = None
+
+        if isinstance(osm_bg, dict):
+            if osm_bg.get("terminals"):
+                bgl_chart["terminals"] = list(osm_bg["terminals"])
+            if not bgl_chart.get("aprons") and osm_bg.get("aprons"):
+                bgl_chart["aprons"] = [ap for ap in osm_bg["aprons"] if not ap.get("_synth_hull")]
+            if isinstance(osm_bg.get("real_world_airlines"), dict) and osm_bg["real_world_airlines"]:
+                bgl_chart["real_world_airlines"] = dict(osm_bg["real_world_airlines"])
+            osm_bg_stands = osm_bg.get("osm_stands") or osm_bg.get("stands") or []
+            if not bgl_chart.get("stands") and osm_bg_stands:
+                bgl_chart["stands"] = [dict(s) for s in osm_bg_stands]
+                bgl_chart["osm_stands"] = [dict(s) for s in osm_bg_stands]
+            elif bgl_chart.get("stands") and osm_bg_stands:
+                for bst in bgl_chart["stands"]:
+                    bla, blo = bst.get("lat"), bst.get("lon")
+                    if bla is None or blo is None:
+                        continue
+                    best_ost = None
+                    best_od = 24.0
+                    for ost in osm_bg_stands:
+                        ola, olo = ost.get("lat"), ost.get("lon")
+                        if ola is not None and olo is not None:
+                            od = haversine_m(bla, blo, ola, olo)
+                            if od < best_od:
+                                best_od = od
+                                best_ost = ost
+                    if best_ost is not None:
+                        o_ref_bg = str(best_ost.get("ref") or "").strip()
+                        if o_ref_bg:
+                            bst["osm_ref"] = o_ref_bg
+                        if not bst.get("terminal") and best_ost.get("terminal"):
+                            bst["terminal"] = best_ost["terminal"]
+                        if best_ost.get("has_jetway") and not bst.get("is_ga"):
+                            bst["has_jetway"] = True
+                bgl_chart["osm_stands"] = [dict(s) for s in osm_bg_stands]
+
+        bgl_chart["_bgl_source_sig"] = bgl_sig
+        bgl_chart["source"] = "msfs_bgl"
+        self._verify_and_repair_runways_from_db(icao_u, bgl_chart)
+        self._auto_heal_chart_geom_v5(bgl_chart, extra_stands=extra_stands)
+        self._ensure_complete_apron_surfaces(bgl_chart)
+        return bgl_chart
+
+    def _auto_heal_chart_geom_v5(self, chart, extra_stands=None):
+        """
+        Deterministic `geom_v=5` topological auto-heal pass run on every loaded or cached airport graph:
+          1. Runway Length & Threshold Verification (`> 10%` truncation repair via `default_airports_db.bin`).
+          2. Micro-Gap Bridging: welds disconnected `degree == 1` taxiway endpoints within `18m` of another
+             taxiway node or segment (matching the same designator, unnamed apron link, or forward T-junction),
+             plus runway turnoff welding onto runway centerlines.
+          3. Iterative Dead-End Pruning: recursively strips dangling `degree == 1` taxiway leaf edges not within
+             `35m` of a valid parking stand or runway threshold/entry (while preserving closest projection feet
+             for widebody/terminal stands `35m < d <= 95m`).
+        """
+        if not isinstance(chart, dict):
+            return False
+        icao_u = str(chart.get("icao") or "").strip().upper()
+        modified = self._verify_and_repair_runways_from_db(icao_u, chart)
+
+        twys_in = chart.get("taxiways") or []
+        rwys = chart.get("runways") or []
+        if not twys_in or not rwys:
+            chart["geom_v"] = 5
+            chart["_deadend_pruned_v"] = 5
+            return modified
+
+        is_bgl_source = (chart.get("source") == "msfs_bgl")
+
+        c_lat = float(chart.get("center_lat") or rwys[0]["points"][0][0])
+        c_lon = float(chart.get("center_lon") or rwys[0]["points"][0][1])
+        sx = 111320.0 * max(0.15, math.cos(math.radians(c_lat)))
+        sy = 111320.0
+
+        def _to_m(la, lo):
+            return ((float(lo) - c_lon) * sx, (float(la) - c_lat) * sy)
+
+        def _to_ll(mx, my):
+            return [round(c_lat + my / sy, 6), round(c_lon + mx / sx, 6)]
+
+        def _seg_proj_m(px, py, a, b):
+            dx = b[0] - a[0]
+            dy = b[1] - a[1]
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-6:
+                return math.hypot(px - a[0], py - a[1]), 0.0, a[0], a[1]
+            t = ((px - a[0]) * dx + (py - a[1]) * dy) / l2
+            tc = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            cx = a[0] + tc * dx
+            cy = a[1] + tc * dy
+            return math.hypot(px - cx, py - cy), tc, cx, cy
+
+        # Collect all valid stand coordinates (chart stands, osm_stands, extra_stands, and default_airports_db.bin)
+        stand_pts_m = []
+        seen_st = set()
+        for src_list in (chart.get("stands") or (), chart.get("osm_stands") or (), extra_stands or ()):
+            for s in src_list:
+                if isinstance(s, dict) and s.get("lat") is not None and s.get("lon") is not None:
+                    sk = (round(float(s["lat"]), 5), round(float(s["lon"]), 5))
+                    if sk not in seen_st:
+                        seen_st.add(sk)
+                        stand_pts_m.append(_to_m(s["lat"], s["lon"]))
+        for db_la, db_lo in self._get_db_stand_coords(icao_u):
+            sk = (round(float(db_la), 5), round(float(db_lo), 5))
+            if sk not in seen_st:
+                seen_st.add(sk)
+                stand_pts_m.append(_to_m(db_la, db_lo))
+
+        stand_grid = {}
+        for sx0, sy0 in stand_pts_m:
+            stand_grid.setdefault((int(sx0 // 45.0), int(sy0 // 45.0)), []).append((sx0, sy0))
+
+        def _near_stand_35m(px, py, lim=35.0):
+            gx, gy = int(px // 45.0), int(py // 45.0)
+            d2 = lim * lim
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for sx0, sy0 in stand_grid.get((gx + dx, gy + dy), ()):
+                        if (px - sx0) ** 2 + (py - sy0) ** 2 <= d2:
+                            return True
+            return False
+
+        rwy_segs_m = []
+        rwy_grid = {}
+        rwy_ends_m = []
+        for r in rwys:
+            rpts = r.get("points") or []
+            r_half_w = 0.5 * float(r.get("width") or 45.0)
+            for i in range(len(rpts) - 1):
+                a = _to_m(rpts[i][0], rpts[i][1])
+                b = _to_m(rpts[i + 1][0], rpts[i + 1][1])
+                rid = len(rwy_segs_m)
+                rwy_segs_m.append((a, b, r_half_w))
+                for gx in range(int((min(a[0], b[0]) - 65.0) // 80.0), int((max(a[0], b[0]) + 65.0) // 80.0) + 1):
+                    for gy in range(int((min(a[1], b[1]) - 65.0) // 80.0), int((max(a[1], b[1]) + 65.0) // 80.0) + 1):
+                        rwy_grid.setdefault((gx, gy), []).append(rid)
+            for ei in (r.get("ends") or {}).values():
+                if ei.get("lat") is not None and ei.get("lon") is not None:
+                    rwy_ends_m.append(_to_m(ei["lat"], ei["lon"]))
+
+        def _closest_rwy_proj(px, py):
+            best_d = 1e9
+            best_pt = None
+            for rid in rwy_grid.get((int(px // 80.0), int(py // 80.0)), ()):
+                a, b, _ = rwy_segs_m[rid]
+                d, _, cx, cy = _seg_proj_m(px, py, a, b)
+                if d < best_d:
+                    best_d = d
+                    best_pt = (cx, cy)
+            return best_d, best_pt
+
+        def _near_runway_35m(px, py):
+            for rid in rwy_grid.get((int(px // 80.0), int(py // 80.0)), ()):
+                a, b, _ = rwy_segs_m[rid]
+                if _seg_proj_m(px, py, a, b)[0] <= 35.0:
+                    return True
+            for ex, ey in rwy_ends_m:
+                if (px - ex) ** 2 + (py - ey) ** 2 <= 42.0 ** 2:
+                    return True
+            return False
+
+        if is_bgl_source:
+            # Native MSFS BGL networks have exact integer node indices (0m micro-gaps by construction)
+            chart["geom_v"] = 5
+            chart["_deadend_pruned_v"] = 5
+            return modified
+
+        # Planar graph construction (snapping <= 2.2m, splitting T-junctions <= 4.5m & X-crossings)
+        nodes_xy = []
+        node_grid = {}
+
+        def _get_node(mx, my, snap=2.2):
+            gx, gy = int(mx // 10.0), int(my // 10.0)
+            best_i = -1
+            best_d2 = snap * snap
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for idx in node_grid.get((gx + dx, gy + dy), ()):
+                        nx, ny = nodes_xy[idx]
+                        d2 = (mx - nx) ** 2 + (my - ny) ** 2
+                        if d2 <= best_d2:
+                            best_d2 = d2
+                            best_i = idx
+            if best_i >= 0:
+                return best_i
+            idx = len(nodes_xy)
+            nodes_xy.append((mx, my))
+            node_grid.setdefault((gx, gy), []).append(idx)
+            return idx
+
+        raw_ways = []
+        leadin_nose_tips = set()
+        leadin_entries = set()
+        for tw in twys_in:
+            pts = tw.get("points") or []
+            if len(pts) < 2:
+                continue
+            pts_m = [_to_m(p[0], p[1]) for p in pts]
+            nids = [_get_node(mx, my) for mx, my in pts_m]
+            is_ld = bool(tw.get("is_stand_leadin"))
+            is_rt = bool(tw.get("is_rollthrough_leadin"))
+            ref_norm = re.sub(r"[\s_\-]+", "", str(tw.get("ref") or "")).upper()
+            raw_ways.append((tw, nids, ref_norm, str(tw.get("ref") or ""), str(tw.get("type") or "taxiway"), is_ld, is_rt))
+            if is_ld and nids:
+                leadin_entries.add(nids[0])
+                if not is_rt and _near_stand_35m(*nodes_xy[nids[-1]], lim=16.0):
+                    leadin_nose_tips.add(nids[-1])
+                elif is_rt:
+                    leadin_entries.add(nids[-1])
+
+        init_segs = []
+        seg_grid = {}
+        for w_idx, (_, nids, ref_n, ref_s, tw_t, is_ld, is_rt) in enumerate(raw_ways):
+            for k in range(len(nids) - 1):
+                u, v = nids[k], nids[k + 1]
+                if u == v:
+                    continue
+                a, b = nodes_xy[u], nodes_xy[v]
+                sid = len(init_segs)
+                init_segs.append((w_idx, u, v, a, b, ref_n, ref_s, tw_t, is_ld, is_rt))
+                for gx in range(int((min(a[0], b[0]) - 6.0) // 25.0), int((max(a[0], b[0]) + 6.0) // 25.0) + 1):
+                    for gy in range(int((min(a[1], b[1]) - 6.0) // 25.0), int((max(a[1], b[1]) + 6.0) // 25.0) + 1):
+                        seg_grid.setdefault((gx, gy), []).append(sid)
+
+        seg_splits = {}
+        for n_idx, (nx, ny) in enumerate(nodes_xy):
+            seen_s = set()
+            for sid in seg_grid.get((int(nx // 25.0), int(ny // 25.0)), ()):
+                if sid in seen_s:
+                    continue
+                seen_s.add(sid)
+                _, u, v, a, b, *_ = init_segs[sid]
+                if n_idx == u or n_idx == v:
+                    continue
+                d, tc, cx, cy = _seg_proj_m(nx, ny, a, b)
+                if d <= 4.5 and 0.02 < tc < 0.98:
+                    if math.hypot(cx - a[0], cy - a[1]) > 2.0 and math.hypot(cx - b[0], cy - b[1]) > 2.0:
+                        seg_splits.setdefault(sid, []).append((tc, n_idx))
+
+        checked_pairs = set()
+        for cell_sids in seg_grid.values():
+            nc = len(cell_sids)
+            if nc < 2 or nc > 500:
+                continue
+            for i in range(nc):
+                s1 = cell_sids[i]
+                w1, u1, v1, a1, b1, *_ = init_segs[s1]
+                for j in range(i + 1, nc):
+                    s2 = cell_sids[j]
+                    if s1 == s2:
+                        continue
+                    pk = (s1, s2) if s1 < s2 else (s2, s1)
+                    if pk in checked_pairs:
+                        continue
+                    checked_pairs.add(pk)
+                    w2, u2, v2, a2, b2, *_ = init_segs[s2]
+                    if w1 == w2 or u1 == u2 or u1 == v2 or v1 == u2 or v1 == v2:
+                        continue
+                    dx1, dy1 = b1[0] - a1[0], b1[1] - a1[1]
+                    dx2, dy2 = b2[0] - a2[0], b2[1] - a2[1]
+                    denom = dx1 * dy2 - dy1 * dx2
+                    if abs(denom) < 1e-6:
+                        continue
+                    ox, oy = a2[0] - a1[0], a2[1] - a1[1]
+                    t1 = (ox * dy2 - oy * dx2) / denom
+                    t2 = (ox * dy1 - oy * dx1) / denom
+                    if 0.02 < t1 < 0.98 and 0.02 < t2 < 0.98:
+                        ix = a1[0] + t1 * dx1
+                        iy = a1[1] + t1 * dy1
+                        x_nid = _get_node(ix, iy, snap=2.2)
+                        seg_splits.setdefault(s1, []).append((t1, x_nid))
+                        seg_splits.setdefault(s2, []).append((t2, x_nid))
+
+        # edges: [u, v, length_m, ref_norm, ref_str, tw_type, is_ld, is_rt, alive]
+        edges = []
+        adj = {}
+
+        def _add_planar_edge(nu, nv, ref_n, ref_s, tw_t, is_ld, is_rt):
+            if nu == nv:
+                return -1
+            pa, pb = nodes_xy[nu], nodes_xy[nv]
+            elen = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+            if elen < 0.1:
+                return -1
+            for ex_eid in adj.get(nu, ()):
+                if edges[ex_eid][8]:
+                    eu, ev = edges[ex_eid][0], edges[ex_eid][1]
+                    if (eu == nu and ev == nv) or (eu == nv and ev == nu):
+                        if edges[ex_eid][6] and not is_ld:
+                            edges[ex_eid][3] = ref_n
+                            edges[ex_eid][4] = ref_s
+                            edges[ex_eid][5] = tw_t
+                            edges[ex_eid][6] = False
+                        elif not edges[ex_eid][4] and ref_s:
+                            edges[ex_eid][3] = ref_n
+                            edges[ex_eid][4] = ref_s
+                        return ex_eid
+            eid = len(edges)
+            edges.append([nu, nv, elen, ref_n, ref_s, tw_t, is_ld, is_rt, True])
+            adj.setdefault(nu, []).append(eid)
+            adj.setdefault(nv, []).append(eid)
+            return eid
+
+        def _split_planar_edge(eid, split_nid):
+            eu, ev, _, ref_n, ref_s, tw_t, is_ld, is_rt, alive = edges[eid]
+            if not alive or split_nid in (eu, ev):
+                return
+            edges[eid][8] = False
+            _add_planar_edge(eu, split_nid, ref_n, ref_s, tw_t, is_ld, is_rt)
+            _add_planar_edge(split_nid, ev, ref_n, ref_s, tw_t, is_ld, is_rt)
+
+        for sid, (_, u, v, a, b, ref_n, ref_s, tw_t, is_ld, is_rt) in enumerate(init_segs):
+            sp = seg_splits.get(sid)
+            if sp:
+                sp_sorted = sorted(sp, key=lambda x: x[0])
+                seq = [u] + [nid for _, nid in sp_sorted] + [v]
+            else:
+                seq = [u, v]
+            for k in range(len(seq) - 1):
+                _add_planar_edge(seq[k], seq[k + 1], ref_n, ref_s, tw_t, is_ld, is_rt)
+
+        if not edges:
+            chart["geom_v"] = 5
+            chart["_deadend_pruned_v"] = 5
+            return modified
+
+        # STEP 2: Micro-Gap Bridging (<= 18.0m for disconnected degree-1 taxiway endpoints,
+        #         plus runway turnoff welding onto runway centerlines)
+        bridged_count = 0
+        for _pass in range(2):
+            live_deg = {}
+            for eid, e in enumerate(edges):
+                if e[8]:
+                    live_deg[e[0]] = live_deg.get(e[0], 0) + 1
+                    live_deg[e[1]] = live_deg.get(e[1], 0) + 1
+
+            e_grid = {}
+            for eid, e in enumerate(edges):
+                if not e[8]:
+                    continue
+                pa, pb = nodes_xy[e[0]], nodes_xy[e[1]]
+                for gx in range(int((min(pa[0], pb[0]) - 20.0) // 40.0), int((max(pa[0], pb[0]) + 20.0) // 40.0) + 1):
+                    for gy in range(int((min(pa[1], pb[1]) - 20.0) // 40.0), int((max(pa[1], pb[1]) + 20.0) // 40.0) + 1):
+                        e_grid.setdefault((gx, gy), []).append(eid)
+
+            deg1_nodes = [n_i for n_i, dg in live_deg.items() if dg == 1 and n_i not in leadin_nose_tips]
+            welded_this_pass = 0
+            for u in deg1_nodes:
+                alive_u = [eid for eid in adj.get(u, ()) if edges[eid][8]]
+                if len(alive_u) != 1:
+                    continue
+                e_u = edges[alive_u[0]]
+                nb = e_u[1] if e_u[0] == u else e_u[0]
+                ux, uy = nodes_xy[u]
+                nx0, ny0 = nodes_xy[nb]
+                vlen = math.hypot(ux - nx0, uy - ny0)
+                vx = (ux - nx0) / vlen if vlen > 1e-4 else 0.0
+                vy = (uy - ny0) / vlen if vlen > 1e-4 else 0.0
+                ref_u = e_u[3]
+                ref_s_u = e_u[4]
+                tw_t_u = e_u[5]
+                is_ld_u = (u in leadin_entries) or e_u[6]
+
+                # Check if already on runway or turnoff stopping just outside runway edge
+                d_rw, rw_pt = _closest_rwy_proj(ux, uy)
+                if d_rw <= 12.0:
+                    continue
+                if 12.0 < d_rw <= 35.0 and rw_pt is not None and not is_ld_u:
+                    rw_dx, rw_dy = rw_pt[0] - ux, rw_pt[1] - uy
+                    if (rw_dx * vx + rw_dy * vy) >= 0.25 * d_rw:
+                        rw_nid = _get_node(rw_pt[0], rw_pt[1], snap=2.0)
+                        if rw_nid != u and _add_planar_edge(u, rw_nid, ref_u, ref_s_u, tw_t_u, False, False) >= 0:
+                            bridged_count += 1
+                            welded_this_pass += 1
+                            continue
+
+                # Exclude 2-hop neighborhood so short segments never fold back onto themselves
+                excl_nodes = {u, nb}
+                for eid2 in adj.get(nb, ()):
+                    if edges[eid2][8]:
+                        excl_nodes.add(edges[eid2][0])
+                        excl_nodes.add(edges[eid2][1])
+
+                max_gap = 18.0
+                best_cand = None
+                best_d = max_gap + 1e-6
+                gx0, gy0 = int(ux // 40.0), int(uy // 40.0)
+                seen_eids = set()
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for cand_eid in e_grid.get((gx0 + dx, gy0 + dy), ()):
+                            if cand_eid in seen_eids or not edges[cand_eid][8]:
+                                continue
+                            seen_eids.add(cand_eid)
+                            cu, cv, _, cref_n, _, _, cis_ld, _, _ = edges[cand_eid]
+                            if cu in excl_nodes or cv in excl_nodes:
+                                continue
+                            if cis_ld and not is_ld_u and ref_u:
+                                continue
+                            pa, pb = nodes_xy[cu], nodes_xy[cv]
+                            d, tc, cx, cy = _seg_proj_m(ux, uy, pa, pb)
+                            if d > max_gap or d >= best_d:
+                                continue
+                            same_or_unnamed = (not ref_u) or (not cref_n) or (ref_u == cref_n)
+                            fwd_dot = (cx - ux) * vx + (cy - uy) * vy
+                            if same_or_unnamed:
+                                if d > 4.5 and vlen > 1.0 and fwd_dot < -0.55 * d:
+                                    continue
+                            else:
+                                # Undershot T/Y-junction into another taxiway designator: require forward alignment
+                                if fwd_dot < 0.20 * max(0.5, d):
+                                    continue
+                            best_d = d
+                            best_cand = (cand_eid, cu, cv, tc, cx, cy)
+
+                if best_cand is not None:
+                    cand_eid, cu, cv, tc, cx, cy = best_cand
+                    pa, pb = nodes_xy[cu], nodes_xy[cv]
+                    if tc <= 0.04 or math.hypot(cx - pa[0], cy - pa[1]) <= 2.2:
+                        tgt_nid = cu
+                    elif tc >= 0.96 or math.hypot(cx - pb[0], cy - pb[1]) <= 2.2:
+                        tgt_nid = cv
+                    else:
+                        tgt_nid = _get_node(cx, cy, snap=1.5)
+                        _split_planar_edge(cand_eid, tgt_nid)
+                    if tgt_nid != u and _add_planar_edge(u, tgt_nid, ref_u, ref_s_u, "taxilane" if is_ld_u else tw_t_u, is_ld_u, False) >= 0:
+                        bridged_count += 1
+                        welded_this_pass += 1
+            if welded_this_pass == 0:
+                break
+
+        # STEP 3: Stand Projection Foot Insertion + Iterative <= 35m Dead-End Stub Pruning
+        anchored_nodes = set(leadin_nose_tips)
+
+        # Anchor exact closest taxilane projection foot for every stand (protects widebody/terminal stands 35..95m
+        # AND splits long straight taxilanes right opposite stands <= 35m so overhanging tails trim cleanly!)
+        if stand_pts_m:
+            s_edge_grid = {}
+            for eid, e in enumerate(edges):
+                if not e[8]:
+                    continue
+                pa, pb = nodes_xy[e[0]], nodes_xy[e[1]]
+                for gx in range(int((min(pa[0], pb[0]) - 10.0) // 60.0), int((max(pa[0], pb[0]) + 10.0) // 60.0) + 1):
+                    for gy in range(int((min(pa[1], pb[1]) - 10.0) // 60.0), int((max(pa[1], pb[1]) + 10.0) // 60.0) + 1):
+                        s_edge_grid.setdefault((gx, gy), []).append(eid)
+
+            for sx0, sy0 in stand_pts_m:
+                gx0, gy0 = int(sx0 // 60.0), int(sy0 // 60.0)
+                best_se = None
+                best_sd = 95.0
+                for dx in (-2, -1, 0, 1, 2):
+                    for dy in (-2, -1, 0, 1, 2):
+                        for eid in s_edge_grid.get((gx0 + dx, gy0 + dy), ()):
+                            if not edges[eid][8]:
+                                continue
+                            pa, pb = nodes_xy[edges[eid][0]], nodes_xy[edges[eid][1]]
+                            d, tc, cx, cy = _seg_proj_m(sx0, sy0, pa, pb)
+                            if d < best_sd:
+                                best_sd = d
+                                best_se = (eid, tc, cx, cy)
+                if best_se is not None:
+                    eid, tc, cx, cy = best_se
+                    eu, ev = edges[eid][0], edges[eid][1]
+                    pa, pb = nodes_xy[eu], nodes_xy[ev]
+                    if math.hypot(cx - pa[0], cy - pa[1]) <= 3.5:
+                        anchored_nodes.add(eu)
+                    elif math.hypot(cx - pb[0], cy - pb[1]) <= 3.5:
+                        anchored_nodes.add(ev)
+                    else:
+                        foot_nid = _get_node(cx, cy, snap=2.0)
+                        _split_planar_edge(eid, foot_nid)
+                        anchored_nodes.add(foot_nid)
+
+        for n_i, (nx, ny) in enumerate(nodes_xy):
+            if _near_stand_35m(nx, ny, lim=35.0) or _near_runway_35m(nx, ny):
+                anchored_nodes.add(n_i)
+
+        pair_edges = {}
+        nbrs = {}
+        for eid, e in enumerate(edges):
+            if not e[8]:
+                continue
+            nu, nv = e[0], e[1]
+            pk = (nu, nv) if nu < nv else (nv, nu)
+            pair_edges.setdefault(pk, []).append(eid)
+            nbrs.setdefault(nu, set()).add(nv)
+            nbrs.setdefault(nv, set()).add(nu)
+
+        total_len = sum(edges[eids[0]][2] for eids in pair_edges.values())
+        pruned_len = 0.0
+        pruned_edges = 0
+
+        leaf_q = [n_i for n_i, nb_s in nbrs.items() if len(nb_s) == 1 and n_i not in anchored_nodes]
+        q_head = 0
+        while q_head < len(leaf_q):
+            u = leaf_q[q_head]
+            q_head += 1
+            nb_s = nbrs.get(u)
+            if not nb_s or len(nb_s) != 1 or u in anchored_nodes:
+                continue
+            v = next(iter(nb_s))
+            pk = (u, v) if u < v else (v, u)
+            seg_l = edges[pair_edges[pk][0]][2]
+            if not stand_pts_m and (pruned_len + seg_l) > total_len * 0.45:
+                continue
+            nb_s.discard(v)
+            if v in nbrs:
+                nbrs[v].discard(u)
+            for eid in pair_edges[pk]:
+                edges[eid][8] = False
+            pruned_len += seg_l
+            pruned_edges += 1
+            if len(nbrs.get(v, ())) == 1 and v not in anchored_nodes:
+                leaf_q.append(v)
+
+        if bridged_count > 0 or pruned_edges > 0:
+            modified = True
+            # Reconstruct compact degree-2 merged polylines grouped by (ref_str, tw_type, is_ld, is_rt)
+            group_adj = {}
+            seen_live_pairs = set()
+            for eid, e in enumerate(edges):
+                if not e[8]:
+                    continue
+                nu, nv, _, _, ref_s, tw_t, is_ld, is_rt, _ = e
+                pk = (nu, nv) if nu < nv else (nv, nu)
+                gk = (ref_s, tw_t, is_ld, is_rt)
+                if (gk, pk) in seen_live_pairs:
+                    continue
+                seen_live_pairs.add((gk, pk))
+                gm = group_adj.setdefault(gk, {})
+                gm.setdefault(nu, []).append(nv)
+                gm.setdefault(nv, []).append(nu)
+
+            new_twys = []
+            for (ref_s, tw_t, is_ld, is_rt), gm in group_adj.items():
+                vis_e = set()
+                seeds = [nk for nk, nbs in gm.items() if len(nbs) != 2] + list(gm.keys())
+                for s_n in seeds:
+                    for nb in gm.get(s_n, ()):
+                        ek = (s_n, nb) if s_n < nb else (nb, s_n)
+                        if ek in vis_e:
+                            continue
+                        vis_e.add(ek)
+                        chain = [s_n, nb]
+                        cur, prev = nb, s_n
+                        while len(gm.get(cur, ())) == 2 and len(nbrs.get(cur, ())) <= 2:
+                            nxt = gm[cur][0] if gm[cur][1] == prev else gm[cur][1]
+                            ek2 = (cur, nxt) if cur < nxt else (nxt, cur)
+                            if ek2 in vis_e:
+                                break
+                            vis_e.add(ek2)
+                            chain.append(nxt)
+                            prev, cur = cur, nxt
+                        if is_ld and not is_rt:
+                            if chain[0] in leadin_nose_tips and chain[-1] not in leadin_nose_tips:
+                                chain.reverse()
+                        tw_obj = {
+                            "ref": ref_s,
+                            "type": tw_t,
+                            "points": [_to_ll(*nodes_xy[nid]) for nid in chain],
+                        }
+                        if is_ld:
+                            tw_obj["is_stand_leadin"] = True
+                        if is_rt:
+                            tw_obj["is_rollthrough_leadin"] = True
+                        new_twys.append(tw_obj)
+
+            if new_twys:
+                chart["taxiways"] = new_twys
+
+            # Prune orphaned grass holding points (> 15m from surviving taxiway segments)
+            hps_in = chart.get("holding_points") or []
+            if hps_in and new_twys:
+                live_segs = []
+                live_grid = {}
+                for tw in new_twys:
+                    pts_m = [_to_m(p[0], p[1]) for p in (tw.get("points") or [])]
+                    for i in range(len(pts_m) - 1):
+                        a, b = pts_m[i], pts_m[i + 1]
+                        sid = len(live_segs)
+                        live_segs.append((a, b))
+                        for gx in range(int((min(a[0], b[0]) - 16.0) // 50.0), int((max(a[0], b[0]) + 16.0) // 50.0) + 1):
+                            for gy in range(int((min(a[1], b[1]) - 16.0) // 50.0), int((max(a[1], b[1]) + 16.0) // 50.0) + 1):
+                                live_grid.setdefault((gx, gy), []).append(sid)
+                kept_hps = []
+                for hp in hps_in:
+                    if hp.get("lat") is None or hp.get("lon") is None:
+                        continue
+                    hx, hy = _to_m(hp["lat"], hp["lon"])
+                    if any(_seg_proj_m(hx, hy, live_segs[sid][0], live_segs[sid][1])[0] <= 15.0 for sid in live_grid.get((int(hx // 50.0), int(hy // 50.0)), ())):
+                        kept_hps.append(hp)
+                if len(kept_hps) != len(hps_in):
+                    chart["holding_points"] = kept_hps
+
+            chart.pop("_apron_hull_sig", None)
+            self._ensure_complete_apron_surfaces(chart)
+            chart.pop("_render_cache", None)
+            if icao_u:
+                self.graph_cache.pop(icao_u, None)
+
+        if modified:
+            all_la = [p[0] for r in (chart.get("runways") or []) for p in (r.get("points") or [])] + [
+                p[0] for t in (chart.get("taxiways") or []) for p in (t.get("points") or [])
+            ]
+            all_lo = [p[1] for r in (chart.get("runways") or []) for p in (r.get("points") or [])] + [
+                p[1] for t in (chart.get("taxiways") or []) for p in (t.get("points") or [])
+            ]
+            if all_la and all_lo:
+                min_la, max_la = min(all_la), max(all_la)
+                min_lo, max_lo = min(all_lo), max(all_lo)
+                chart["center_lat"] = round(0.5 * (min_la + max_la), 6)
+                chart["center_lon"] = round(0.5 * (min_lo + max_lo), 6)
+                chart["bbox"] = [round(min_la, 6), round(min_lo, 6), round(max_la, 6), round(max_lo, 6)]
+
+        chart["geom_v"] = 5
+        chart["_deadend_pruned_v"] = 5
+        return modified
 
     def _fetch_via_osm_api06(self, center_lat, center_lon, extra_stands=None, icao=None):
         """
@@ -750,16 +2582,18 @@ class TaxiRouter:
         }
 
         def _is_chart_complete(c_dict):
-            if not c_dict or not c_dict.get("runways") or c_dict.get("geom_v") != 4:
-                return False
-            if icao in ("EHAM", "ZGGG", "KSFO", "KBFI") and int(c_dict.get("_chart_rev") or 0) < 2:
-                return False
-            if icao in mega_min_runways and len(c_dict.get("osm_stands") or c_dict.get("stands") or ()) < 25 and int(c_dict.get("_chart_rev") or 0) < 2:
+            if not c_dict or not c_dict.get("runways") or int(c_dict.get("geom_v") or 0) < 5:
                 return False
             if len(c_dict.get("runways", [])) < mega_min_runways.get(icao, 1):
                 return False
             tw_pts = [p for t in c_dict.get("taxiways", []) for p in t.get("points", [])]
             if not tw_pts:
+                return False
+            if c_dict.get("source") == "msfs_bgl":
+                return True
+            if icao in ("EHAM", "ZGGG", "KSFO", "KBFI") and int(c_dict.get("_chart_rev") or 0) < 2:
+                return False
+            if icao in mega_min_runways and len(c_dict.get("osm_stands") or c_dict.get("stands") or ()) < 25 and int(c_dict.get("_chart_rev") or 0) < 2:
                 return False
             full_ext = bool(c_dict.get("full_rwy_extent"))
             is_mega = icao in mega_min_runways
@@ -811,12 +2645,65 @@ class TaxiRouter:
         cached = self.memory_cache.get(icao)
         if cached and not _is_coords_valid(cached):
             cached = None
+
+        # Priority 1: If a Community BGL scenery is installed for `icao`, prioritize its connected BGL surface graph
+        # and update the local cache in-place whenever `_bgl_source_sig` differs or `geom_v < 5`.
+        comm_bgl = self._get_best_bgl_entry(icao, community_only=True)
+        if comm_bgl is not None:
+            if (
+                cached is None
+                or cached.get("_bgl_source_sig") != comm_bgl["sig"]
+                or int(cached.get("geom_v") or 0) < 5
+                or int(cached.get("_bgl_stands_v") or 0) < 3
+            ):
+                bgl_comm_chart = self._build_bgl_first_chart(
+                    icao,
+                    base_osm_chart=cached,
+                    center_lat=center_lat,
+                    center_lon=center_lon,
+                    extra_stands=extra_stands,
+                    community_only=True,
+                    min_runways_req=mega_min_runways.get(icao, 1),
+                )
+                if bgl_comm_chart is not None and _is_coords_valid(bgl_comm_chart):
+                    self._merge_extra_stands(bgl_comm_chart, extra_stands)
+                    self.memory_cache[icao] = bgl_comm_chart
+                    self.graph_cache.pop(icao, None)
+                    self._save_disk_cache()
+                    return bgl_comm_chart
+
+        # Priority 2: Auto-upgrade older cached charts (`geom_v < 5`) in-place via `geom_v=5` topological auto-heal
+        if cached and int(cached.get("geom_v") or 0) < 5:
+            self._auto_heal_chart_geom_v5(cached, extra_stands=extra_stands)
+            self._ensure_complete_apron_surfaces(cached)
+            self.memory_cache[icao] = cached
+            self.graph_cache.pop(icao, None)
+            self._save_disk_cache()
+
         if cached and _is_chart_complete(cached):
             self._merge_extra_stands(cached, extra_stands)
             return cached
         if cached and (center_lat is None or center_lon is None):
             center_lat = cached.get("center_lat")
             center_lon = cached.get("center_lon")
+
+        # Priority 3: Before querying Overpass/OSM for an uncached or incomplete airport, check any installed BGL
+        # (including Official / OneStore / Steam / live SimConnect Facility Data)
+        bgl_any_chart = self._build_bgl_first_chart(
+            icao,
+            base_osm_chart=cached,
+            center_lat=center_lat,
+            center_lon=center_lon,
+            extra_stands=extra_stands,
+            community_only=False,
+            min_runways_req=mega_min_runways.get(icao, 1),
+        )
+        if bgl_any_chart is not None and _is_coords_valid(bgl_any_chart):
+            self._merge_extra_stands(bgl_any_chart, extra_stands)
+            self.memory_cache[icao] = bgl_any_chart
+            self.graph_cache.pop(icao, None)
+            self._save_disk_cache()
+            return bgl_any_chart
 
         if center_lat is not None and center_lon is not None and icao not in mega_min_runways:
             s = round(float(center_lat) - 0.055, 5)
@@ -1258,17 +3145,22 @@ class TaxiRouter:
             if isinstance(raw_als, (set, tuple)):
                 raw_als = list(raw_als)
             st_als = [str(a).strip().upper() for a in raw_als if a and str(a).strip().upper() not in ("", "ANY", "NONE")]
+            s_lat = round(float(lat), 6)
+            s_lon = round(float(lon), 6)
+            dup_item = None
             if clean in seen_items:
-                existing_als = seen_items[clean].setdefault("airlines", [])
-                existing_gsx = seen_items[clean].setdefault("gsx_airlines", [])
+                cand_ex = seen_items[clean]
+                if haversine_m(s_lat, s_lon, float(cand_ex["lat"]), float(cand_ex["lon"])) <= 15.0:
+                    dup_item = cand_ex
+            if dup_item is not None:
+                existing_als = dup_item.setdefault("airlines", [])
+                existing_gsx = dup_item.setdefault("gsx_airlines", [])
                 for ac in st_als:
                     if ac not in existing_als:
                         existing_als.append(ac)
                     if ac not in existing_gsx:
                         existing_gsx.append(ac)
                 continue
-            s_lat = round(float(lat), 6)
-            s_lon = round(float(lon), 6)
             hdg = st.get("heading")
             if hdg is not None:
                 try:
@@ -1296,11 +3188,15 @@ class TaxiRouter:
                 "is_ga": bool(st.get("is_ga", False)),
                 "is_military": bool(st.get("is_military", False)),
                 "gsx_airlines": list(st_als),
-                "airlines": list(st_als)
+                "airlines": list(st_als),
             }
+            for extra_k in ("msfs_stand", "gsx_alias", "gate_alias", "raw_name", "osm_ref", "display_label", "ptype", "radius", "name_idx", "number", "suffix", "bgl_source"):
+                if st.get(extra_k) not in (None, ""):
+                    item[extra_k] = st[extra_k]
             if hdg is not None:
                 item["heading"] = hdg
-            seen_items[clean] = item
+            if clean not in seen_items:
+                seen_items[clean] = item
             gsx_stands.append(item)
         if gsx_stands:
             self._enrich_stand_headings(gsx_stands, tws, terms)
@@ -1514,7 +3410,8 @@ class TaxiRouter:
                 chart["center_lat"] = round(0.5 * (min_la + max_la), 6)
                 chart["center_lon"] = round(0.5 * (min_lo + max_lo), 6)
                 chart["bbox"] = [round(min_la, 6), round(min_lo, 6), round(max_la, 6), round(max_lo, 6)]
-                chart["geom_v"] = 4
+                chart["geom_v"] = 5
+                chart["_deadend_pruned_v"] = 5
                 chart["full_rwy_extent"] = True
 
         return extra_stands
@@ -2501,7 +4398,7 @@ class TaxiRouter:
 
         chart["_apron_hull_sig"] = (2, len(chart.get("stands") or ()), len(chart.get("taxiways") or ()), len(chart.get("runways") or ()))
 
-    def _parse_osm_geometry(self, icao, osm_data, center_lat, center_lon):
+    def _parse_osm_geometry(self, icao, osm_data, center_lat, center_lon, _skip_auto_heal=False):
         runways = []
         raw_runway_ways = []
         taxiways = []
@@ -2576,7 +4473,8 @@ class TaxiRouter:
                         })
                 elif aeroway == "gate":
                     ref = (tags.get("ref") or tags.get("name") or "").strip().rstrip(";")
-                    if ref:
+                    # Exclude multi-door terminal lounge labels (e.g. "Gate 5 & 6", "Gates 1-4", "Boarding Gate A/B")
+                    if ref and len(ref) <= 14 and not re.search(r'[&/,]|\band\b|\bet\b|\d+\s*-\s*\d+', ref, re.IGNORECASE):
                         gate_nodes.append({
                             "ref": ref,
                             "lat": round(lat, 6),
@@ -3259,7 +5157,7 @@ class TaxiRouter:
 
         res_chart = {
             "icao": icao,
-            "geom_v": 4,
+            "geom_v": 5,
             "full_rwy_extent": True,
             "center_lat": round(c_lat, 6),
             "center_lon": round(c_lon, 6),
@@ -3273,10 +5171,12 @@ class TaxiRouter:
             "stands": stands,
             "osm_stands": [dict(s) for s in stands]
         }
-        self._prune_dangling_taxiway_stubs(res_chart)
-        res_chart["_deadend_pruned_v"] = 3
+        if not _skip_auto_heal:
+            self._auto_heal_chart_geom_v5(res_chart)
+        res_chart["_deadend_pruned_v"] = 5
         res_chart["_chart_rev"] = 2
-        self._ensure_complete_apron_surfaces(res_chart)
+        if not _skip_auto_heal:
+            self._ensure_complete_apron_surfaces(res_chart)
         return res_chart
 
     def _compute_runway_ends(self, ref_str, pts):
@@ -3482,23 +5382,50 @@ class TaxiRouter:
 
         stand_leadin_only_nodes = stand_leadin_nodes - non_leadin_nodes
 
-        # 2. Insert all runways (subdivided every 45m so high-speed exit turnoffs connect to runway centerline)
+        # 2. Insert all runways (subdivided every 40m + split at any <= 18m taxiway crossing/exit projections)
+        num_tw_nodes = len(nodes)
         for rwy in chart.get("runways", []):
             pts = rwy.get("points", [])
             ref = f"RWY {rwy.get('ref', '')}"
+            snap_rwy_lim = max(18.0, min(28.0, float(rwy.get("width") or 45.0) * 0.45))
             for i in range(len(pts) - 1):
                 lat1, lon1 = pts[i]
                 lat2, lon2 = pts[i + 1]
                 seg_len = haversine_m(lat1, lon1, lat2, lon2)
                 steps = max(1, int(seg_len // 40.0))
+                split_fracs = [s / float(steps) for s in range(1, steps + 1)]
+                tw_snaps = []
+                min_rla = min(lat1, lat2) - 0.0004
+                max_rla = max(lat1, lat2) + 0.0004
+                min_rlo = min(lon1, lon2) - 0.0006
+                max_rlo = max(lon1, lon2) + 0.0006
+                for u_tw in range(num_tw_nodes):
+                    if u_tw in stand_leadin_tips and u_tw not in stand_leadin_entries:
+                        continue
+                    ula, ulo = nodes[u_tw]
+                    if min_rla <= ula <= max_rla and min_rlo <= ulo <= max_rlo:
+                        pla, plo, tpr, dm = point_to_segment_projection(ula, ulo, lat1, lon1, lat2, lon2)
+                        if dm <= snap_rwy_lim:
+                            split_fracs.append(tpr)
+                            tw_ref = ""
+                            for _, _, _, r_nm, _ in adj.get(u_tw, ()):
+                                if r_nm and not str(r_nm).startswith("RWY"):
+                                    tw_ref = str(r_nm)
+                                    break
+                            tw_snaps.append((u_tw, pla, plo, tw_ref))
+                split_fracs.sort()
                 prev_u = get_node_idx(lat1, lon1)
-                for s in range(1, steps + 1):
-                    f = s / float(steps)
+                for f in split_fracs:
                     mlat = lat1 + f * (lat2 - lat1)
                     mlon = lon1 + f * (lon2 - lon1)
                     curr_v = get_node_idx(mlat, mlon)
-                    add_edge(prev_u, curr_v, ref, "runway")
-                    prev_u = curr_v
+                    if curr_v != prev_u:
+                        add_edge(prev_u, curr_v, ref, "runway")
+                        prev_u = curr_v
+                for u_tw, pla, plo, tw_ref in tw_snaps:
+                    rwy_v = get_node_idx(pla, plo)
+                    if rwy_v != u_tw:
+                        add_edge(u_tw, rwy_v, tw_ref, "taxiway")
 
         # 3. Bridge T-junctions where a dead-end / fillet tip is within 20m of an intersecting taxiway node
         #    or within 36m of a runway centerline node (when OSM mappers stop a turnoff at the runway edge)
@@ -3534,6 +5461,109 @@ class TaxiRouter:
                 if best_v is not None:
                     ref_u = adj[u][0][3] if adj[u] else ""
                     add_edge(u, best_v, ref_u, "taxilane" if is_leadin_entry else "taxiway")
+
+        # 3b. Universal Disconnected Apron / Stand-LeadIn Component Bridging:
+        #     When OSM mappers draw `parking_position` lead-ins or apron taxilanes stopping short of a long
+        #     straight taxiway segment (no vertex within 32m, e.g. GMMN Stand E4), project disconnected
+        #     components (<= 165m) perpendicularly onto the nearest main-network taxiway edge and split cleanly.
+        visited_comp = set()
+        all_comps = []
+        rwy_touch_nodes = {u_i for u_i, es in adj.items() if any(e[4] == "runway" for e in es)}
+        for seed_i in range(len(nodes)):
+            if seed_i in visited_comp or not adj.get(seed_i):
+                continue
+            q_c = [seed_i]
+            visited_comp.add(seed_i)
+            comp_nodes = []
+            while q_c:
+                cur_c = q_c.pop()
+                comp_nodes.append(cur_c)
+                for nb_c, _, _, _, _ in adj.get(cur_c, ()):
+                    if nb_c not in visited_comp:
+                        visited_comp.add(nb_c)
+                        q_c.append(nb_c)
+            all_comps.append(comp_nodes)
+
+        if len(all_comps) > 1:
+            main_comp_set = set()
+            for c_list in all_comps:
+                if any(n_c in rwy_touch_nodes for n_c in c_list):
+                    main_comp_set.update(c_list)
+            if not main_comp_set:
+                all_comps.sort(key=len, reverse=True)
+                main_comp_set = set(all_comps[0])
+
+            orphan_comps = [c_list for c_list in all_comps if c_list[0] not in main_comp_set]
+            if orphan_comps:
+                # Index non-runway edges of main_comp_set into 0.002-deg (~220m) spatial cells
+                main_edge_grid = {}
+                for u_m in list(main_comp_set):
+                    if u_m in stand_leadin_only_nodes:
+                        continue
+                    ula_m, ulo_m = nodes[u_m]
+                    for v_m, _, _, ref_m, et_m in adj.get(u_m, ()):
+                        if u_m >= v_m or et_m == "runway" or v_m not in main_comp_set or v_m in stand_leadin_only_nodes:
+                            continue
+                        vla_m, vlo_m = nodes[v_m]
+                        r0 = int(math.floor(min(ula_m, vla_m) / 0.002)) - 1
+                        r1 = int(math.floor(max(ula_m, vla_m) / 0.002)) + 1
+                        c0 = int(math.floor(min(ulo_m, vlo_m) / 0.002)) - 1
+                        c1 = int(math.floor(max(ulo_m, vlo_m) / 0.002)) + 1
+                        e_item = (u_m, v_m, ref_m, et_m)
+                        for gr in range(r0, r1 + 1):
+                            for gc in range(c0, c1 + 1):
+                                main_edge_grid.setdefault((gr, gc), []).append(e_item)
+
+                for c_list in orphan_comps:
+                    # Prefer bridging from stand_leadin_entries or degree-1 tips (never from the parked nose tip if avoidable)
+                    cand_u = [n_c for n_c in c_list if n_c in stand_leadin_entries]
+                    if not cand_u:
+                        cand_u = [n_c for n_c in c_list if len(adj.get(n_c, ())) <= 1 and n_c not in stand_leadin_tips]
+                    if not cand_u:
+                        cand_u = list(c_list)
+
+                    best_br = None
+                    best_br_d = 165.0
+                    for u_c in cand_u:
+                        ula_c, ulo_c = nodes[u_c]
+                        cell_c = (int(math.floor(ula_c / 0.002)), int(math.floor(ulo_c / 0.002)))
+                        seen_e = set()
+                        for u_m, v_m, ref_m, et_m in main_edge_grid.get(cell_c, ()):
+                            ek = (u_m, v_m)
+                            if ek in seen_e:
+                                continue
+                            seen_e.add(ek)
+                            pla, plo, t_p, d_p = point_to_segment_projection(
+                                ula_c, ulo_c, nodes[u_m][0], nodes[u_m][1], nodes[v_m][0], nodes[v_m][1]
+                            )
+                            if d_p < best_br_d:
+                                best_br_d = d_p
+                                best_br = (u_c, u_m, v_m, pla, plo, t_p, ref_m, et_m)
+
+                    if best_br is not None:
+                        u_c, u_m, v_m, pla, plo, t_p, ref_m, et_m = best_br
+                        if t_p <= 0.06 or haversine_m(pla, plo, nodes[u_m][0], nodes[u_m][1]) <= 3.0:
+                            tgt_node = u_m
+                        elif t_p >= 0.94 or haversine_m(pla, plo, nodes[v_m][0], nodes[v_m][1]) <= 3.0:
+                            tgt_node = v_m
+                        else:
+                            tgt_node = len(nodes)
+                            nodes.append((round(pla, 7), round(plo, 7)))
+                            adj[tgt_node] = []
+                            adj[u_m] = [e for e in adj.get(u_m, ()) if e[0] != v_m]
+                            adj[v_m] = [e for e in adj.get(v_m, ()) if e[0] != u_m]
+                            add_edge(u_m, tgt_node, ref_m, et_m)
+                            add_edge(tgt_node, v_m, ref_m, et_m)
+                            main_comp_set.add(tgt_node)
+                            r_sp = int(math.floor(pla / 0.002))
+                            c_sp = int(math.floor(plo / 0.002))
+                            for dr_s in (-1, 0, 1):
+                                for dc_s in (-1, 0, 1):
+                                    cell_list = main_edge_grid.setdefault((r_sp + dr_s, c_sp + dc_s), [])
+                                    cell_list.append((u_m, tgt_node, ref_m, et_m))
+                                    cell_list.append((tgt_node, v_m, ref_m, et_m))
+                        add_edge(u_c, tgt_node, "", "taxilane")
+                        main_comp_set.update(c_list)
 
         # 4. Penalize mid-runway crossings (> 75m from runway thresholds) so routes prefer perimeter taxiways (e.g. A at LFMN)
         rwys = chart.get("runways", [])
@@ -3889,7 +5919,7 @@ class TaxiRouter:
                 best_idx = idx
         return best_idx
 
-    def _find_atc_departure_holding_node(self, graph, target_rwy_obj, thresh_lat, thresh_lon, atc_taxi_via):
+    def _find_atc_departure_holding_node(self, graph, target_rwy_obj, thresh_lat, thresh_lon, atc_taxi_via, target_hint_pt=None):
         """
         When ATC issues an explicit departure taxi clearance (e.g. 'taxi via B, hold short of runway 36'
         or 'taxi to holding point W37, runway 07, via LP, LT, W2, L4, W37'), locates the runway holding
@@ -3938,6 +5968,15 @@ class TaxiRouter:
                 if etype != "runway" and not ref and dist_m <= 45.0:
                     expanded_nodes.add(v)
 
+        rwy_len_m = 0.0
+        for i in range(len(rpts) - 1):
+            rwy_len_m += haversine_m(rpts[i][0], rpts[i][1], rpts[i + 1][0], rpts[i + 1][1])
+        if rwy_len_m <= 1.0:
+            rwy_len_m = float(target_rwy_obj.get("length_m") or 2000.0)
+        # Do not terminate departure routes early at mid-field crossings or far high-speed exits
+        # (ignore runway-node proximity beyond ~60% of runway length from the departure threshold)
+        max_hold_thresh_dist_m = max(180.0, rwy_len_m * 0.60)
+
         best_node = None
         best_score = float('inf')
         for u in expanded_nodes:
@@ -3953,6 +5992,9 @@ class TaxiRouter:
             if d_rwy > 85.0:
                 continue
             d_thresh = haversine_m(nlat, nlon, thresh_lat, thresh_lon)
+            if d_thresh > max_hold_thresh_dist_m:
+                if target_hint_pt is None or haversine_m(nlat, nlon, target_hint_pt[0], target_hint_pt[1]) > 75.0:
+                    continue
             # Prefer the holding-bar position right outside the runway edge (14m..55m from centerline, non-runway node)
             hold_offset_pen = 0.0
             if is_rwy_node or d_rwy < 12.0:
@@ -3963,10 +6005,20 @@ class TaxiRouter:
                 hold_offset_pen = abs(d_rwy - 26.0) * 1.5
             # Direct-on-via bonus over 1-hop unnamed fillet
             hop_pen = 0.0 if u in via_nodes else 35.0
-            score = d_thresh + hold_offset_pen + hop_pen
+            if target_hint_pt is not None:
+                d_hint = haversine_m(nlat, nlon, target_hint_pt[0], target_hint_pt[1])
+                score = d_hint * 2.5 + d_thresh * 0.15 + hold_offset_pen + hop_pen
+            else:
+                score = d_thresh + hold_offset_pen + hop_pen
             if score < best_score:
                 best_score = score
                 best_node = u
+
+        # If target_hint_pt is explicitly provided (e.g. SayIntentions taxi_path endpoint at an intersection holding bar),
+        # trust best_node when it sits right next to target_hint_pt (<= 75m)
+        if best_node is not None and target_hint_pt is not None:
+            if haversine_m(nodes[best_node][0], nodes[best_node][1], target_hint_pt[0], target_hint_pt[1]) <= 75.0:
+                return best_node
 
         # If atc_taxi_via has a preceding taxiway (e.g. W44 -> W45 on LFPO RWY 06), verify that best_node
         # is not on the backwards stub behind the junction when the taxiway continues forward toward the threshold
@@ -4091,7 +6143,90 @@ class TaxiRouter:
 
         return fallback
 
-    def _astar_single_leg(self, graph, start_idx, goal_idx, allow_runway_start=False, goal_in_heading=None, start_out_heading=None, atc_taxi_via=None, strict_start_heading=True):
+    def _build_corridor_fn(self, atc_taxi_path):
+        """
+        Builds a fast spatial-grid distance query `d_corr_m(lat, lon)` (in meters)
+        to an external ATC `taxi_path` polyline `[[lat, lon], ...]`.
+        Returns None if `atc_taxi_path` has fewer than 2 valid coordinates.
+        """
+        if not atc_taxi_path or len(atc_taxi_path) < 2:
+            return None
+        try:
+            pts_ll = []
+            for p in atc_taxi_path:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    pts_ll.append((float(p[0]), float(p[1])))
+            if len(pts_ll) < 2:
+                return None
+        except Exception:
+            return None
+
+        lat0, lon0 = pts_ll[0]
+        m_per_lat = 111320.0
+        m_per_lon = max(1000.0, 111320.0 * math.cos(math.radians(lat0)))
+        pts_xy = [((la - lat0) * m_per_lat, (lo - lon0) * m_per_lon) for la, lo in pts_ll]
+
+        segs = []
+        cell_size = 120.0
+        pad_m = 160.0
+        grid = {}
+        for i in range(len(pts_xy) - 1):
+            ay, ax = pts_xy[i]
+            by, bx = pts_xy[i + 1]
+            dx = bx - ax
+            dy = by - ay
+            lsq = dx * dx + dy * dy
+            if lsq < 0.01:
+                continue
+            seg_idx = len(segs)
+            segs.append((ax, ay, dx, dy, lsq))
+            gx0 = int(math.floor((min(ax, bx) - pad_m) / cell_size))
+            gx1 = int(math.floor((max(ax, bx) + pad_m) / cell_size))
+            gy0 = int(math.floor((min(ay, by) - pad_m) / cell_size))
+            gy1 = int(math.floor((max(ay, by) + pad_m) / cell_size))
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    grid.setdefault((gx, gy), []).append(seg_idx)
+
+        if not segs:
+            return None
+
+        step = max(1, len(pts_xy) // 24)
+        sample_xy = pts_xy[::step]
+        if sample_xy[-1] != pts_xy[-1]:
+            sample_xy.append(pts_xy[-1])
+
+        def _dist_m(lat, lon):
+            py = (lat - lat0) * m_per_lat
+            px = (lon - lon0) * m_per_lon
+            cand = grid.get((int(math.floor(px / cell_size)), int(math.floor(py / cell_size))))
+            if cand:
+                best_d2 = float('inf')
+                for s_i in cand:
+                    ax, ay, dx, dy, lsq = segs[s_i]
+                    t = ((px - ax) * dx + (py - ay) * dy) / lsq
+                    if t < 0.0:
+                        t = 0.0
+                    elif t > 1.0:
+                        t = 1.0
+                    ex = px - (ax + t * dx)
+                    ey = py - (ay + t * dy)
+                    d2 = ex * ex + ey * ey
+                    if d2 < best_d2:
+                        best_d2 = d2
+                return math.sqrt(best_d2)
+            best_d2 = float('inf')
+            for sy, sx in sample_xy:
+                ex = px - sx
+                ey = py - sy
+                d2 = ex * ex + ey * ey
+                if d2 < best_d2:
+                    best_d2 = d2
+            return math.sqrt(best_d2)
+
+        return _dist_m
+
+    def _astar_single_leg(self, graph, start_idx, goal_idx, allow_runway_start=False, goal_in_heading=None, start_out_heading=None, atc_taxi_via=None, strict_start_heading=True, corridor_fn=None):
         if start_idx is None or goal_idx is None:
             return [], []
         nodes = graph["nodes"]
@@ -4223,8 +6358,12 @@ class TaxiRouter:
                 next_ref = ref if ref else last_ref
 
                 actual_edge_cost = dist_m if (allow_runway_start and etype == "runway" and g < 600.0) else edge_cost
-                if not ref and last_ref and etype != "runway" and not last_ref_u.startswith("RWY"):
-                    actual_edge_cost *= 2.0
+                if not ref_norm and etype != "runway":
+                    if last_ref and not last_ref_u.startswith("RWY"):
+                        actual_edge_cost *= 2.0
+                    else:
+                        # Light penalty on unnamed apron/taxilane edges so routes prefer named taxiways over random apron shortcuts
+                        actual_edge_cost *= 1.45
                 if via_set and etype == "runway" and not (allow_runway_start and g < 600.0):
                     actual_edge_cost *= 8.0
                 elif via_set and etype != "runway":
@@ -4237,30 +6376,160 @@ class TaxiRouter:
                             turn_penalty += 550.0
                         if has_via_link and (ref_u in link_refs or ref_u.startswith("LINK")):
                             turn_penalty += 450.0
+                    elif not ref_norm:
+                        # Penalize unnamed apron/taxilane shortcuts when explicit via taxiways are active
+                        actual_edge_cost *= 1.65
+
+                if corridor_fn is not None:
+                    d_corr = corridor_fn(0.5 * (ulat + vlat), 0.5 * (ulon + vlon))
+                    if etype == "runway" and d_corr > 20.0 and not (allow_runway_start and g < 600.0):
+                        actual_edge_cost += max(15.0, dist_m) * 12.0
+                    elif d_corr > 22.0:
+                        off_m = min(d_corr - 22.0, 260.0)
+                        actual_edge_cost += max(8.0, dist_m) * (0.08 * off_m)
 
                 ng = g + actual_edge_cost + turn_penalty
                 next_key = (v, u, next_ref)
                 if ng < best_g.get(next_key, float('inf')):
                     best_g[next_key] = ng
                     came_from[next_key] = (state_key, ref)
-                    h = haversine_m(vlat, vlon, glat, glon) * (0.40 if via_set else 1.0)
+                    # Strictly admissible heuristic: collector edges can be 0.90x (0.108x when in via_set)
+                    h = haversine_m(vlat, vlon, glat, glon) * (0.10 if via_set else 0.90)
                     heapq.heappush(open_heap, (ng + h, ng, v, u, next_ref))
 
         return [], []
 
-    def _strip_route_loops(self, coords, edge_refs):
+    def _count_ordered_via_matches(self, edge_refs, via_norms):
+        """Returns how many normalized refs in `via_norms` appear in order in `edge_refs`."""
+        if not via_norms or not edge_refs:
+            return 0
+        pos = 0
+        n_via = len(via_norms)
+        prev_rn = ""
+        for r in edge_refs:
+            rn = re.sub(r'[\s_\-]+', '', str(r or "")).upper()
+            if not rn or rn.startswith("RWY") or rn == prev_rn:
+                continue
+            prev_rn = rn
+            if rn == via_norms[pos]:
+                pos += 1
+                if pos == n_via:
+                    break
+        return pos
+
+    def _compute_unused_via(self, graph, atc_taxi_via, edge_refs, active_subset=None):
         """
-        Eliminates any closed topological loop or out-and-back dead-end spur (P -> ... -> P)
-        where the route revisits the same node (within 3.5m) after >= 2 segments.
+        Determines which requested taxiways in `atc_taxi_via` do not exist in the airport graph
+        or were not traversed in order by the computed route.
+        Returns (unused_via_refs, unused_via_indices).
+        When `active_subset` is provided (live taxiing where already-passed picks were pruned),
+        only checks nonexistent picks or picks still in `active_subset`.
         """
-        if not coords or len(coords) < 4 or len(edge_refs) != len(coords) - 1:
+        if not atc_taxi_via:
+            return [], []
+        twy_edges = (graph or {}).get("twy_edges_by_norm")
+        if twy_edges is None and graph and graph.get("adj"):
+            twy_edges = {}
+            for u_idx, edges in graph["adj"].items():
+                for v_idx, _, _, ref, etype in edges:
+                    if etype != "runway" and ref:
+                        rn = re.sub(r'[\s_\-]+', '', str(ref)).upper()
+                        if rn and not rn.startswith("RWY"):
+                            twy_edges.setdefault(rn, []).append((u_idx, v_idx, ref))
+        twy_edges = twy_edges or {}
+
+        traversed_runs = []
+        for r in (edge_refs or ()):
+            rn = re.sub(r'[\s_\-]+', '', str(r or "")).upper()
+            if rn and not rn.startswith("RWY"):
+                if not traversed_runs or traversed_runs[-1] != rn:
+                    traversed_runs.append(rn)
+
+        # If live taxiing pruned passed picks, only enforce traversal on the suffix starting at active_subset
+        check_from_idx = 0
+        if active_subset is not None and len(active_subset) < len(atc_taxi_via):
+            check_from_idx = max(0, len(atc_taxi_via) - len(active_subset))
+
+        unused_refs = []
+        unused_indices = []
+        pos = 0
+        for idx, tok in enumerate(atc_taxi_via):
+            raw_tok = str(tok or "").strip().upper()
+            tn = re.sub(r'[\s_\-]+', '', raw_tok)
+            if not tn or tn not in twy_edges:
+                unused_refs.append(raw_tok or str(tok))
+                unused_indices.append(idx)
+                continue
+            if idx < check_from_idx:
+                continue
+            found_k = -1
+            for k in range(pos, len(traversed_runs)):
+                if traversed_runs[k] == tn:
+                    found_k = k
+                    break
+            if found_k >= 0:
+                pos = found_k + 1
+            else:
+                unused_refs.append(raw_tok or str(tok))
+                unused_indices.append(idx)
+        return unused_refs, unused_indices
+
+    def _strip_route_loops(self, coords, edge_refs, preserve_via=None):
+        """
+        Strips exact zero-distance duplicate points and exact back-and-forth retraces/spikes
+        (P -> Q -> P or symmetric dead-end spurs), while strictly preserving intentional revisits
+        (e.g. A -> B -> A) and real loops containing picked taxiways.
+        """
+        if not coords or len(coords) < 2 or len(edge_refs) != len(coords) - 1:
             return coords, edge_refs
+
+        via_norms = [
+            re.sub(r'[\s_\-]+', '', str(t or "")).upper()
+            for t in (preserve_via or ())
+            if re.sub(r'[\s_\-]+', '', str(t or "")).upper()
+        ]
+        via_set = set(via_norms)
+
         out_c = list(coords)
         out_r = list(edge_refs)
+
+        # 1. Strip exact zero-distance consecutive duplicate points (<= 0.25m)
+        idx = 0
+        while idx < len(out_c) - 1:
+            if haversine_m(out_c[idx][0], out_c[idx][1], out_c[idx + 1][0], out_c[idx + 1][1]) <= 0.25:
+                cand_r = out_r[:idx] + out_r[idx + 1:]
+                if not via_norms or self._count_ordered_via_matches(cand_r, via_norms) >= self._count_ordered_via_matches(out_r, via_norms):
+                    del out_c[idx + 1]
+                    del out_r[idx]
+                    continue
+            idx += 1
+
+        if len(out_c) < 4:
+            return out_c, out_r
+
+        def _is_exact_retrace(c_list, i_s, j_e):
+            span = j_e - i_s
+            if span < 2:
+                return False
+            if span == 2:
+                return haversine_m(c_list[i_s][0], c_list[i_s][1], c_list[j_e][0], c_list[j_e][1]) <= 3.5
+            if span % 2 != 0:
+                return False
+            half = span // 2
+            for k in range(half):
+                p1 = c_list[i_s + k]
+                p2 = c_list[j_e - k]
+                if abs(p1[0] - p2[0]) > 0.000035 or abs(p1[1] - p2[1]) > 0.000055:
+                    return False
+                if haversine_m(p1[0], p1[1], p2[0], p2[1]) > 3.5:
+                    return False
+            return True
+
         changed = True
         while changed and len(out_c) >= 4:
             changed = False
             n_pts = len(out_c)
+            base_matches = self._count_ordered_via_matches(out_r, via_norms) if via_norms else 0
             for i in range(n_pts - 2):
                 la_i, lo_i = out_c[i]
                 found_j = None
@@ -4268,6 +6537,31 @@ class TaxiRouter:
                     la_j, lo_j = out_c[j]
                     if abs(la_i - la_j) <= 0.000035 and abs(lo_i - lo_j) <= 0.000055:
                         if haversine_m(la_i, lo_i, la_j, lo_j) <= 3.5:
+                            is_retrace = _is_exact_retrace(out_c, i, j)
+                            if not is_retrace:
+                                if via_norms:
+                                    # Preserve real loops and intentional revisits when picks are active
+                                    continue
+                                # Without picks, only strip tiny accidental junction triangles (<= 3 hops, < 60m)
+                                if (j - i) > 3:
+                                    continue
+                                loop_len = sum(
+                                    haversine_m(out_c[m][0], out_c[m][1], out_c[m + 1][0], out_c[m + 1][1])
+                                    for m in range(i, j)
+                                )
+                                if loop_len >= 60.0:
+                                    continue
+                            elif via_norms:
+                                # Preserve a retrace/spike if removing it would drop a picked taxiway
+                                loop_norms = {
+                                    re.sub(r'[\s_\-]+', '', str(r or "")).upper()
+                                    for r in out_r[i:j]
+                                    if r
+                                }
+                                if loop_norms & via_set:
+                                    cand_r = out_r[:i] + out_r[j:]
+                                    if self._count_ordered_via_matches(cand_r, via_norms) < base_matches:
+                                        continue
                             found_j = j
                             break
                 if found_j is not None:
@@ -4277,15 +6571,17 @@ class TaxiRouter:
                     break
         return out_c, out_r
 
-    def _astar_path(self, graph, start_idx, goal_idx, allow_runway_start=False, goal_in_heading=None, start_out_heading=None, atc_taxi_via=None):
+    def _astar_path(self, graph, start_idx, goal_idx, allow_runway_start=False, goal_in_heading=None, start_out_heading=None, atc_taxi_via=None, atc_taxi_path=None):
+        corridor_fn = self._build_corridor_fn(atc_taxi_path) if atc_taxi_path else None
         coords, edge_refs = self._astar_single_leg(
             graph, start_idx, goal_idx,
             allow_runway_start=allow_runway_start,
             goal_in_heading=goal_in_heading,
             start_out_heading=start_out_heading,
-            atc_taxi_via=atc_taxi_via
+            atc_taxi_via=atc_taxi_via,
+            corridor_fn=corridor_fn
         )
-        coords, edge_refs = self._strip_route_loops(coords, edge_refs)
+        coords, edge_refs = self._strip_route_loops(coords, edge_refs, preserve_via=atc_taxi_via)
         if not atc_taxi_via or start_idx is None or goal_idx is None or start_idx == goal_idx:
             return coords, edge_refs
 
@@ -4315,7 +6611,7 @@ class TaxiRouter:
             return coords, edge_refs
 
         seq_idx = 0
-        compressed_single = self._compress_taxiway_refs(edge_refs)
+        compressed_single = self._compress_taxiway_refs(edge_refs, coords=coords, preserve_via=valid_req)
         for er in compressed_single:
             er_n = re.sub(r'[\s_\-]+', '', str(er or "")).upper()
             if seq_idx < len(valid_req) and er_n == valid_req[seq_idx]:
@@ -4339,10 +6635,11 @@ class TaxiRouter:
                     start_out_heading=cur_out_hdg,
                     goal_in_heading=goal_in_heading,
                     atc_taxi_via=rem_req,
-                    strict_start_heading=(cur_node == start_idx)
+                    strict_start_heading=(cur_node == start_idx),
+                    corridor_fn=corridor_fn
                 )
                 if len(rem_coords) >= 2:
-                    rem_comp = self._compress_taxiway_refs(rem_refs)
+                    rem_comp = self._compress_taxiway_refs(rem_refs, coords=rem_coords, preserve_via=rem_req)
                     r_idx = 0
                     for er in rem_comp:
                         er_n = re.sub(r'[\s_\-]+', '', str(er or "")).upper()
@@ -4367,13 +6664,21 @@ class TaxiRouter:
                 if junc_nodes:
                     best_j = min(
                         junc_nodes,
-                        key=lambda n_i: 0.70 * haversine_m(c_lat, c_lon, nodes[n_i][0], nodes[n_i][1]) + 0.50 * haversine_m(nodes[n_i][0], nodes[n_i][1], glat, glon)
+                        key=lambda n_i: (
+                            0.70 * haversine_m(c_lat, c_lon, nodes[n_i][0], nodes[n_i][1])
+                            + 0.50 * haversine_m(nodes[n_i][0], nodes[n_i][1], glat, glon)
+                            + (corridor_fn(nodes[n_i][0], nodes[n_i][1]) * 4.0 if corridor_fn is not None else 0.0)
+                        )
                     )
                     n_lat, n_lon = nodes[best_j]
                 else:
                     best_nxt = min(
                         nxt_edges,
-                        key=lambda e: 0.75 * haversine_m(c_lat, c_lon, nodes[e[0]][0], nodes[e[0]][1]) + 0.45 * haversine_m(nodes[e[0]][0], nodes[e[0]][1], glat, glon)
+                        key=lambda e: (
+                            0.75 * haversine_m(c_lat, c_lon, nodes[e[0]][0], nodes[e[0]][1])
+                            + 0.45 * haversine_m(nodes[e[0]][0], nodes[e[0]][1], glat, glon)
+                            + (corridor_fn(nodes[e[0]][0], nodes[e[0]][1]) * 4.0 if corridor_fn is not None else 0.0)
+                        )
                     )
                     n_lat, n_lon = nodes[best_nxt[0]]
             else:
@@ -4390,6 +6695,8 @@ class TaxiRouter:
                 d_u_goal = haversine_m(ulat, ulon, n_lat, n_lon)
                 d_v_goal = haversine_m(vlat, vlon, n_lat, n_lon)
                 sc = 0.50 * haversine_m(c_lat, c_lon, ulat, ulon) + 1.0 * d_v_goal
+                if corridor_fn is not None:
+                    sc += corridor_fn(0.5 * (ulat + vlat), 0.5 * (ulon + vlon)) * 5.0
                 if prev_nodes_set and u_cand in prev_nodes_set and v_cand in prev_nodes_set:
                     sc += 550.0
                 # Penalize edges oriented away from the target direction
@@ -4411,20 +6718,26 @@ class TaxiRouter:
                 allow_runway_start=(allow_runway_start and cur_node == start_idx),
                 start_out_heading=cur_out_hdg,
                 atc_taxi_via=local_via,
-                strict_start_heading=(cur_node == start_idx)
+                strict_start_heading=(cur_node == start_idx),
+                corridor_fn=corridor_fn
             )
             visited_rn = any(re.sub(r'[\s_\-]+', '', str(r or "")).upper() == rn for r in leg_refs)
-            if not visited_rn and u_best != cur_node:
-                leg_coords_u, leg_refs_u = self._astar_single_leg(
-                    graph, cur_node, u_best,
-                    allow_runway_start=(allow_runway_start and cur_node == start_idx),
-                    start_out_heading=cur_out_hdg,
-                    atc_taxi_via=local_via,
-                    strict_start_heading=(cur_node == start_idx)
-                )
-                if len(leg_coords_u) >= 2:
-                    leg_coords = leg_coords_u + [[nodes[v_best][0], nodes[v_best][1]]]
-                    leg_refs = leg_refs_u + [raw_ref]
+            if not visited_rn:
+                if u_best == cur_node:
+                    leg_coords = [[nodes[u_best][0], nodes[u_best][1]], [nodes[v_best][0], nodes[v_best][1]]]
+                    leg_refs = [raw_ref]
+                else:
+                    leg_coords_u, leg_refs_u = self._astar_single_leg(
+                        graph, cur_node, u_best,
+                        allow_runway_start=(allow_runway_start and cur_node == start_idx),
+                        start_out_heading=cur_out_hdg,
+                        atc_taxi_via=local_via,
+                        strict_start_heading=(cur_node == start_idx),
+                        corridor_fn=corridor_fn
+                    )
+                    if len(leg_coords_u) >= 2:
+                        leg_coords = leg_coords_u + [[nodes[v_best][0], nodes[v_best][1]]]
+                        leg_refs = leg_refs_u + [raw_ref]
 
             if len(leg_coords) >= 2:
                 all_coords.extend(leg_coords[1:])
@@ -4448,14 +6761,15 @@ class TaxiRouter:
                 start_out_heading=cur_out_hdg,
                 goal_in_heading=goal_in_heading,
                 atc_taxi_via=[last_rn] if has_fwd_last_rn else None,
-                strict_start_heading=(cur_node == start_idx)
+                strict_start_heading=(cur_node == start_idx),
+                corridor_fn=corridor_fn
             )
             if len(fin_coords) >= 2:
                 all_coords.extend(fin_coords[1:])
                 all_refs.extend(fin_refs)
 
         if len(all_coords) >= 2 and len(all_refs) == len(all_coords) - 1:
-            all_coords, all_refs = self._strip_route_loops(all_coords, all_refs)
+            all_coords, all_refs = self._strip_route_loops(all_coords, all_refs, preserve_via=valid_req)
             return all_coords, all_refs
         return coords, edge_refs
 
@@ -5148,7 +7462,8 @@ class TaxiRouter:
         user_on_ground=None,
         gate_hdg=None,
         no_pushback=False,
-        atc_taxi_via=None
+        atc_taxi_via=None,
+        atc_taxi_path=None
     ):
         """
         Computes the full geo-referenced taxi route for Departure or Arrival.
@@ -5181,6 +7496,7 @@ class TaxiRouter:
 
         graph = self._get_or_build_graph(chart)
         if not graph["nodes"] or not target_end_info:
+            fb_unused = [str(x).strip().upper() for x in (atc_taxi_via or []) if str(x).strip()]
             return {
                 "runway_id": runway_id,
                 "available_runways": avail_rwys,
@@ -5189,7 +7505,9 @@ class TaxiRouter:
                 "taxiway_sequence": [],
                 "clearance_text": f"Stand {gate_name} ➔ RWY {runway_id}",
                 "detected_exit": None,
-                "live_status": "READY"
+                "live_status": "READY",
+                "unused_via": fb_unused,
+                "unused_via_indices": list(range(len(fb_unused))),
             }
 
         gate_node = self._find_directional_gate_node(
@@ -5264,7 +7582,9 @@ class TaxiRouter:
                     "taxiway_sequence": [],
                     "clearance_text": f"RWY {runway_id} Entered -> Taxi Monitoring Stopped",
                     "detected_exit": hold_name,
-                    "live_status": "ON_RUNWAY"
+                    "live_status": "ON_RUNWAY",
+                    "unused_via": [],
+                    "unused_via_indices": [],
                 }
 
             if isinstance(atc_taxi_via, list) and len(atc_taxi_via) == 0:
@@ -5278,8 +7598,35 @@ class TaxiRouter:
                     "taxiway_sequence": [],
                     "clearance_text": f"Stand {gate_name} -> Click Taxiways -> {hold_suffix}",
                     "detected_exit": hold_name,
-                    "live_status": "PARKED"
+                    "live_status": "PARKED",
+                    "unused_via": [],
+                    "unused_via_indices": [],
                 }
+
+            # Validate SayIntentions / external ATC corridor geometry against the active departure stand & runway
+            eff_corr_path = None
+            corr_check_fn = None
+            dep_hold_hint_pt = None
+            if atc_taxi_path and len(atc_taxi_path) >= 2:
+                c_fn = self._build_corridor_fn(atc_taxi_path)
+                if c_fn is not None:
+                    d_gate_corr = min(
+                        haversine_m(gate_lat, gate_lon, float(atc_taxi_path[0][0]), float(atc_taxi_path[0][1])),
+                        c_fn(gate_lat, gate_lon)
+                    )
+                    d_user_corr = c_fn(user_lat, user_lon) if (user_at_airport and user_lat is not None and user_lon is not None) else float('inf')
+                    if d_gate_corr <= 220.0 or d_user_corr <= 95.0:
+                        eff_corr_path = atc_taxi_path
+                        corr_check_fn = c_fn
+                        end_pt = (float(atc_taxi_path[-1][0]), float(atc_taxi_path[-1][1]))
+                        rpts_tgt = (target_rwy_obj or {}).get("points") or []
+                        if len(rpts_tgt) >= 2:
+                            d_end_rwy = min(
+                                point_to_segment_projection(end_pt[0], end_pt[1], rpts_tgt[i][0], rpts_tgt[i][1], rpts_tgt[i + 1][0], rpts_tgt[i + 1][1])[3]
+                                for i in range(len(rpts_tgt) - 1)
+                            )
+                            if d_end_rwy <= 130.0:
+                                dep_hold_hint_pt = end_pt
 
             # Target is the ATC-assigned holding point (if atc_taxi_via connects to the runway)
             # or the holding point / taxiway entry near the takeoff threshold of `runway_id`
@@ -5287,7 +7634,14 @@ class TaxiRouter:
             atc_hold_matched = False
             if atc_taxi_via:
                 rwy_node = self._find_atc_departure_holding_node(
-                    graph, target_rwy_obj, thresh_lat, thresh_lon, atc_taxi_via
+                    graph, target_rwy_obj, thresh_lat, thresh_lon, atc_taxi_via,
+                    target_hint_pt=dep_hold_hint_pt
+                )
+                if rwy_node is not None:
+                    atc_hold_matched = True
+            if rwy_node is None and dep_hold_hint_pt is not None:
+                rwy_node = self._find_nearest_node(
+                    graph, dep_hold_hint_pt[0], dep_hold_hint_pt[1], prefer_non_runway=True, max_dist_m=70.0
                 )
                 if rwy_node is not None:
                     atc_hold_matched = True
@@ -5322,28 +7676,43 @@ class TaxiRouter:
                         return p_coords[:rwy_run_start + 1], e_refs[:rwy_run_start]
                 return p_coords, e_refs
 
+            dep_corr_sig = (
+                (len(eff_corr_path), round(float(eff_corr_path[0][0]), 5), round(float(eff_corr_path[-1][0]), 5))
+                if eff_corr_path else None
+            )
             dep_route_key = (
                 str(gate_name or ""),
                 str(runway_id or ""),
-                tuple(str(x).upper() for x in (atc_taxi_via or ()))
+                tuple(str(x).upper() for x in (atc_taxi_via or ())),
+                dep_corr_sig
             )
             is_actively_taxiing_out = bool(user_at_airport and (dist_from_gate > 32.0 or (user_gs or 0.0) > 1.5))
 
+            dep_active_via_subset = None
             if is_actively_taxiing_out:
+                dep_pruned_box = [None]
+
                 def _compute_live_dep():
                     pruned_via = self._prune_passed_atc_taxi_via(
                         graph, user_lat, user_lon, user_hdg, rwy_node, atc_taxi_via
                     )
+                    dep_pruned_box[0] = pruned_via
                     s_node = self._find_nearest_node(
                         graph, user_lat, user_lon,
                         prefer_non_runway=(not is_crossing_rwy),
                         max_dist_m=500.0
                     )
+                    live_corr = (
+                        eff_corr_path
+                        if (eff_corr_path and corr_check_fn is not None and corr_check_fn(user_lat, user_lon) <= 95.0)
+                        else None
+                    )
                     p_c, e_r = self._astar_path(
                         graph, s_node, rwy_node,
                         allow_runway_start=is_crossing_rwy,
                         start_out_heading=None,
-                        atc_taxi_via=pruned_via
+                        atc_taxi_via=pruned_via,
+                        atc_taxi_path=live_corr
                     )
                     return _clip_backtrack_runway(p_c, e_r)
 
@@ -5357,6 +7726,7 @@ class TaxiRouter:
                     user_gs=user_gs,
                     compute_fresh_fn=_compute_live_dep
                 )
+                dep_active_via_subset = dep_pruned_box[0] if dep_pruned_box[0] is not None else []
             else:
                 start_lat, start_lon = (user_lat, user_lon) if user_at_airport else (gate_lat, gate_lon)
                 dep_out_hdg = gate_hdg if no_pushback else None
@@ -5369,7 +7739,8 @@ class TaxiRouter:
                         graph, gate_node, rwy_node,
                         allow_runway_start=is_crossing_rwy,
                         start_out_heading=dep_out_hdg,
-                        atc_taxi_via=atc_taxi_via
+                        atc_taxi_via=atc_taxi_via,
+                        atc_taxi_path=eff_corr_path
                     )
                     path_coords, edge_refs = _clip_backtrack_runway(path_coords, edge_refs)
                     self._cached_parked_dep_astar = (parked_astar_sig, list(path_coords or []), list(edge_refs or []))
@@ -5381,7 +7752,14 @@ class TaxiRouter:
                 }
                 route_pts = [[round(start_lat, 6), round(start_lon, 6)]] + path_coords
 
-            seq = self._compress_taxiway_refs(edge_refs)
+            seq = self._compress_taxiway_refs(
+                edge_refs,
+                coords=route_pts[1:] if len(route_pts) == len(edge_refs) + 2 else route_pts,
+                preserve_via=atc_taxi_via
+            )
+            unused_via, unused_via_indices = self._compute_unused_via(
+                graph, atc_taxi_via, edge_refs, active_subset=dep_active_via_subset
+            )
             # Check if a named holding point is near the end of the route
             via_str = " -> ".join(seq) if seq else "Direct"
             hold_suffix = f"Hold {hold_name} (RWY {runway_id})" if hold_name else f"Hold Short RWY {runway_id}"
@@ -5397,7 +7775,9 @@ class TaxiRouter:
                 "taxiway_sequence": seq,
                 "clearance_text": clearance,
                 "detected_exit": hold_name,
-                "live_status": live_status
+                "live_status": live_status,
+                "unused_via": unused_via,
+                "unused_via_indices": unused_via_indices,
             }
 
         else:
@@ -5422,8 +7802,28 @@ class TaxiRouter:
                     "taxiway_sequence": [],
                     "clearance_text": f"RWY {runway_id} -> Click Taxiways -> Stand {gate_name}",
                     "detected_exit": None,
-                    "live_status": "PLANNED"
+                    "live_status": "PLANNED",
+                    "unused_via": [],
+                    "unused_via_indices": [],
                 }
+
+            arr_corr_path = None
+            arr_corr_fn = None
+            if atc_taxi_path and len(atc_taxi_path) >= 2:
+                c_fn_arr = self._build_corridor_fn(atc_taxi_path)
+                if c_fn_arr is not None:
+                    d_arr_gate_corr = min(
+                        haversine_m(gate_lat, gate_lon, float(atc_taxi_path[-1][0]), float(atc_taxi_path[-1][1])),
+                        c_fn_arr(gate_lat, gate_lon)
+                    )
+                    if d_arr_gate_corr <= 220.0:
+                        arr_corr_path = atc_taxi_path
+                        arr_corr_fn = c_fn_arr
+
+            arr_corr_sig = (
+                (len(arr_corr_path), round(float(arr_corr_path[0][0]), 5), round(float(arr_corr_path[-1][0]), 5))
+                if arr_corr_path else None
+            )
 
             rwy_exit_norms = self._get_runway_exit_refs(graph, target_rwy_obj)
 
@@ -5462,6 +7862,8 @@ class TaxiRouter:
                 # Aircraft has already exited the runway! Route directly from live aircraft position to assigned gate!
                 icao = chart.get("icao", "")
                 dist_gate = haversine_m(user_lat, user_lon, gate_lat, gate_lon)
+                edge_refs = []
+                arr_active_via_subset = []
                 if (
                     dist_gate < 42.0
                     and gate_hdg is not None
@@ -5474,17 +7876,26 @@ class TaxiRouter:
                     arr_route_key = (
                         str(gate_name or ""),
                         str(runway_id or ""),
-                        tuple(str(x).upper() for x in (atc_taxi_via or ()))
+                        tuple(str(x).upper() for x in (atc_taxi_via or ())),
+                        arr_corr_sig
                     )
+                    arr_pruned_box = [None]
 
                     def _compute_live_arr():
                         pruned_via = self._prune_passed_atc_taxi_via(
                             graph, user_lat, user_lon, user_hdg, gate_node, atc_taxi_via
                         )
+                        arr_pruned_box[0] = pruned_via
                         s_node = self._find_nearest_node(graph, user_lat, user_lon, prefer_non_runway=True, max_dist_m=300.0)
+                        live_arr_corr = (
+                            arr_corr_path
+                            if (arr_corr_path and arr_corr_fn is not None and arr_corr_fn(user_lat, user_lon) <= 95.0)
+                            else None
+                        )
                         p_c, e_r = self._astar_path(
                             graph, s_node, gate_node, allow_runway_start=False, goal_in_heading=gate_hdg,
-                            atc_taxi_via=pruned_via
+                            atc_taxi_via=pruned_via,
+                            atc_taxi_path=live_arr_corr
                         )
                         full_c = list(p_c or []) + [[round(gate_lat, 6), round(gate_lon, 6)]]
                         full_r = list(e_r or []) + ([e_r[-1]] if e_r else [""])
@@ -5500,9 +7911,13 @@ class TaxiRouter:
                         user_gs=user_gs,
                         compute_fresh_fn=_compute_live_arr
                     )
+                    arr_active_via_subset = arr_pruned_box[0] if arr_pruned_box[0] is not None else []
                     if not route_pts or route_pts[-1] != [round(gate_lat, 6), round(gate_lon, 6)]:
                         route_pts = list(route_pts) + [[round(gate_lat, 6), round(gate_lon, 6)]]
-                    seq = self._compress_taxiway_refs(edge_refs)
+                    seq = self._compress_taxiway_refs(edge_refs, coords=route_pts, preserve_via=atc_taxi_via)
+                unused_via, unused_via_indices = self._compute_unused_via(
+                    graph, atc_taxi_via, edge_refs, active_subset=arr_active_via_subset
+                )
                 det_exit = live_arr.get("detected_exit") or (seq[0] if seq else None)
                 if det_exit and seq:
                     det_n = re.sub(r'[\s_\-]+', '', str(det_exit)).upper()
@@ -5523,7 +7938,9 @@ class TaxiRouter:
                     "taxiway_sequence": seq,
                     "clearance_text": clearance,
                     "detected_exit": det_exit,
-                    "live_status": status
+                    "live_status": status,
+                    "unused_via": unused_via,
+                    "unused_via_indices": unused_via_indices,
                 }
 
             elif live_arr and live_arr["state"] == "LANDING_ROLL":
@@ -5553,6 +7970,7 @@ class TaxiRouter:
                         eff_atc_via = None
                 if exit_node is None:
                     exit_node = self._find_nearest_node(graph, roll_lat, roll_lon, prefer_non_runway=False, max_dist_m=250.0)
+                roll_corr_use = arr_corr_path if eff_atc_via is not None else None
                 roll_astar_sig = (
                     str(chart.get("icao") or "").upper(),
                     id(graph),
@@ -5561,6 +7979,7 @@ class TaxiRouter:
                     gate_hdg,
                     round(float(exit_out_hdg), 2) if exit_out_hdg is not None else None,
                     tuple(str(x).upper() for x in eff_atc_via) if eff_atc_via is not None else None,
+                    arr_corr_sig if roll_corr_use is not None else None,
                 )
                 cached_r = getattr(self, "_cached_rollout_arr_astar", None)
                 if cached_r and cached_r[0] == roll_astar_sig:
@@ -5569,13 +7988,17 @@ class TaxiRouter:
                     path_coords, edge_refs = self._astar_path(
                         graph, exit_node, gate_node, allow_runway_start=False, goal_in_heading=gate_hdg,
                         start_out_heading=exit_out_hdg,
-                        atc_taxi_via=eff_atc_via
+                        atc_taxi_via=eff_atc_via,
+                        atc_taxi_path=roll_corr_use
                     )
                     self._cached_rollout_arr_astar = (roll_astar_sig, list(path_coords or []), list(edge_refs or []))
                 route_pts = path_coords + [[round(gate_lat, 6), round(gate_lon, 6)]]
                 exit_start = [ list(graph["nodes"][exit_node]) ][0] if exit_node is not None else (route_pts[0] if route_pts else [roll_lat, roll_lon])
                 rollout_pts = [[round(roll_lat, 6), round(roll_lon, 6)], exit_start]
-                seq = self._compress_taxiway_refs(edge_refs)
+                seq = self._compress_taxiway_refs(edge_refs, coords=path_coords, preserve_via=eff_atc_via)
+                unused_via, unused_via_indices = self._compute_unused_via(
+                    graph, atc_taxi_via, edge_refs, active_subset=eff_atc_via if eff_atc_via is not None else []
+                )
                 det_exit = chosen_exit_ref or (seq[0] if seq else None)
                 seq, rem_seq = _sanitize_arrival_seq(seq, det_exit)
                 via_str = " -> ".join(rem_seq) if rem_seq else "Apron"
@@ -5590,7 +8013,9 @@ class TaxiRouter:
                     "taxiway_sequence": seq,
                     "clearance_text": clearance,
                     "detected_exit": det_exit,
-                    "live_status": "LANDING_ROLL"
+                    "live_status": "LANDING_ROLL",
+                    "unused_via": unused_via,
+                    "unused_via_indices": unused_via_indices,
                 }
 
             else:
@@ -5619,13 +8044,15 @@ class TaxiRouter:
                 path_coords, edge_refs = self._astar_path(
                     graph, exit_node, gate_node, allow_runway_start=False, goal_in_heading=gate_hdg,
                     start_out_heading=exit_out_hdg,
-                    atc_taxi_via=atc_taxi_via
+                    atc_taxi_via=atc_taxi_via,
+                    atc_taxi_path=arr_corr_path
                 )
                 route_pts = path_coords + [[round(gate_lat, 6), round(gate_lon, 6)]]
                 exit_start = list(graph["nodes"][exit_node]) if exit_node is not None else (route_pts[0] if route_pts else [end_lat, end_lon])
                 rollout_pts = [[thresh_lat, thresh_lon], exit_start]
 
-                seq = self._compress_taxiway_refs(edge_refs)
+                seq = self._compress_taxiway_refs(edge_refs, coords=path_coords, preserve_via=atc_taxi_via)
+                unused_via, unused_via_indices = self._compute_unused_via(graph, atc_taxi_via, edge_refs)
                 det_exit = chosen_exit_ref or (seq[0] if seq else None)
                 seq, rem_seq = _sanitize_arrival_seq(seq, det_exit)
                 via_str = " -> ".join(rem_seq) if rem_seq else "Apron"
@@ -5640,21 +8067,42 @@ class TaxiRouter:
                     "taxiway_sequence": seq,
                     "clearance_text": clearance,
                     "detected_exit": det_exit,
-                    "live_status": "PLANNED"
+                    "live_status": "PLANNED",
+                    "unused_via": unused_via,
+                    "unused_via_indices": unused_via_indices,
                 }
 
-    def _compress_taxiway_refs(self, edge_refs):
-        seq = []
-        for r in edge_refs:
+    def _compress_taxiway_refs(self, edge_refs, coords=None, preserve_via=None):
+        preserve_set = {
+            re.sub(r'[\s_\-]+', '', str(x or "")).upper()
+            for x in (preserve_via or ())
+            if x
+        }
+        has_coords = bool(coords and len(coords) == len(edge_refs) + 1)
+        runs = []  # [[r_clean, edge_count, run_len_m], ...]
+        for idx, r in enumerate(edge_refs):
+            seg_len = (
+                haversine_m(coords[idx][0], coords[idx][1], coords[idx + 1][0], coords[idx + 1][1])
+                if has_coords else 0.0
+            )
             r_clean = (r or "").strip()
             if not r_clean or r_clean.startswith("RWY"):
                 continue
-            if not seq or seq[-1] != r_clean:
-                if len(seq) >= 2 and seq[-2] == r_clean:
-                    seq.pop()
+            if runs and runs[-1][0] == r_clean:
+                runs[-1][1] += 1
+                runs[-1][2] += seg_len
+            elif len(runs) >= 2 and runs[-2][0] == r_clean:
+                mid_ref, mid_cnt, mid_len = runs[-1]
+                mid_norm = re.sub(r'[\s_\-]+', '', mid_ref).upper()
+                if mid_norm not in preserve_set and mid_cnt <= 2 and (not has_coords or mid_len < 32.0):
+                    runs.pop()
+                    runs[-1][1] += 1
+                    runs[-1][2] += seg_len
                 else:
-                    seq.append(r_clean)
-        return seq
+                    runs.append([r_clean, 1, seg_len])
+            else:
+                runs.append([r_clean, 1, seg_len])
+        return [item[0] for item in runs]
 
     def _find_nearest_holding_point_name(self, chart, lat, lon):
         best_ref = None

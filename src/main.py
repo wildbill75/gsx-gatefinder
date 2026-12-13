@@ -127,7 +127,12 @@ if __name__ == "__main__":
         if not already_alive:
             try:
                 hwnd = (
-                    ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.0")
+                    ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.5")
+                    or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.4")
+                    or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.3")
+                    or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.2")
+                    or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.1")
+                    or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.1.0")
                     or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.0.9")
                     or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.0.8")
                     or ctypes.windll.user32.FindWindowW(None, "MSFS 2024 - GateFinder V2.0.7")

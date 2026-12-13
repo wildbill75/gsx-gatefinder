@@ -2,138 +2,138 @@
   "content": [
     {
       "path": "en-US.locPak",
-      "size": 930,
-      "date": 134393860400121874
+      "size": 1175,
+      "date": 134413717946655792
     },
     {
       "path": "fr-FR.locPak",
-      "size": 930,
-      "date": 134393860417460404
+      "size": 1175,
+      "date": 134413717946949520
     },
     {
       "path": "html_ui/efb_ui/efb_apps/GateFinderEfbApp/Assets/app-icon.svg",
       "size": 1776,
-      "date": 134384725064613128
+      "date": 134384725064613136
     },
     {
       "path": "html_ui/efb_ui/efb_apps/GateFinderEfbApp/GateFinderEfbApp.css",
       "size": 895,
-      "date": 134384725077082224
+      "date": 134384725077082208
     },
     {
       "path": "html_ui/efb_ui/efb_apps/GateFinderEfbApp/GateFinderEfbApp.js",
       "size": 7271,
-      "date": 134393860470549144
+      "date": 134413789707657984
     },
     {
       "path": "html_ui/icons/toolbar/GateFinder-OFF.svg",
       "size": 1731,
-      "date": 134383013070298532
+      "date": 134383013070298544
     },
     {
       "path": "html_ui/icons/toolbar/GateFinder.svg",
       "size": 1731,
-      "date": 134383013070298532
+      "date": 134383013070298544
     },
     {
       "path": "html_ui/icons/toolbar/GateFinderPanel-OFF.svg",
       "size": 1731,
-      "date": 134383013070298532
+      "date": 134383013070298544
     },
     {
       "path": "html_ui/icons/toolbar/GateFinderPanel.svg",
       "size": 1731,
-      "date": 134383013070303850
+      "date": 134383013070303840
     },
     {
       "path": "html_ui/icons/toolbar/ICON_TOOLBAR_GATEFINDER-OFF.svg",
       "size": 1731,
-      "date": 134383013070303850
+      "date": 134383013070303840
     },
     {
       "path": "html_ui/icons/toolbar/ICON_TOOLBAR_GATEFINDER.svg",
       "size": 1731,
-      "date": 134383013070303850
+      "date": 134383013070303840
     },
     {
       "path": "html_ui/icons/toolbar/ICON_TOOLBAR_GATEFINDERPANEL-OFF.svg",
       "size": 1731,
-      "date": 134383013070303850
+      "date": 134383013070303840
     },
     {
       "path": "html_ui/icons/toolbar/ICON_TOOLBAR_GATEFINDERPANEL.svg",
       "size": 1731,
-      "date": 134383013070303850
+      "date": 134383013070303840
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderEfbFrame.html",
-      "size": 34708,
-      "date": 134393861054285052
+      "size": 36461,
+      "date": 134416619439374672
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderFenixFrame.html",
-      "size": 34792,
-      "date": 134393861086971452
+      "size": 37291,
+      "date": 134416619439882832
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderPanel.css",
-      "size": 12904,
-      "date": 134391344921591864
+      "size": 16678,
+      "date": 134413717319538496
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderPanel.html",
-      "size": 7030,
-      "date": 134393861020330308
+      "size": 7569,
+      "date": 134416619438953920
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderPanel.js",
-      "size": 231381,
-      "date": 134393860485431878
+      "size": 309325,
+      "date": 134416619285399664
     },
     {
       "path": "html_ui/Pages/VCockpit/Instruments/FNX32X/EFB/EfbHost_Captain.html",
-      "size": 18171,
-      "date": 134393860503976222
+      "size": 18413,
+      "date": 134413717799021856
     },
     {
       "path": "html_ui/Pages/VCockpit/Instruments/FNX32X/EFB/EfbHost_FO.html",
-      "size": 18164,
-      "date": 134393860523431070
+      "size": 18406,
+      "date": 134413717800144000
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/GateFinder-OFF.svg",
       "size": 1731,
-      "date": 134383013070309152
+      "date": 134383013070309136
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/GateFinder.svg",
       "size": 1731,
-      "date": 134383013070309152
+      "date": 134383013070309136
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/GateFinderPanel-OFF.svg",
       "size": 1731,
-      "date": 134383013070309152
+      "date": 134383013070309136
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/GateFinderPanel.svg",
       "size": 1731,
-      "date": 134383013070314982
+      "date": 134383013070314976
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/ICON_TOOLBAR_GATEFINDER-OFF.svg",
       "size": 1731,
-      "date": 134383013070320672
+      "date": 134383013070320656
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/ICON_TOOLBAR_GATEFINDER.svg",
       "size": 1731,
-      "date": 134383013070325652
+      "date": 134383013070325664
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/ICON_TOOLBAR_GATEFINDERPANEL-OFF.svg",
       "size": 1731,
-      "date": 134383013070325652
+      "date": 134383013070325664
     },
     {
       "path": "html_ui/Textures/Menu/toolbar/ICON_TOOLBAR_GATEFINDERPANEL.svg",
@@ -143,7 +143,7 @@
     {
       "path": "InGamePanels/InGamePanel_GateFinder.spb",
       "size": 688,
-      "date": 134380175399843684
+      "date": 134380175399843680
     }
   ]
 }

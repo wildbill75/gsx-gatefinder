@@ -177,33 +177,45 @@ def gate_tokens_match(raw_a: Optional[str], raw_b: Optional[str]) -> bool:
 
 def parse_gsx_gate_tokens(gate_str: str) -> Dict[str, str]:
     """
-    Splits a gate label (e.g. 'F 37', 'Gate D 92L', 'Apron 1 North Gate 142', '42', 'F33R') into
-    prefix ('F'), number ('37'), and suffix ('', 'L', 'R') for GSX menu matching.
+    Splits a gate label (e.g. 'F 37', 'Gate D 92L', 'Apron 1 North Gate 142', '42', 'F33R',
+    'Cargo 12', 'Ramp Cargo 5') into prefix ('F'), number ('37'), suffix ('', 'L', 'R'),
+    search_query, and is_cargo flag for GSX menu matching.
     """
     if not gate_str:
-        return {"prefix": "", "number": "", "suffix": "", "search_query": ""}
+        return {"prefix": "", "number": "", "suffix": "", "search_query": "", "is_cargo": False}
     s = str(gate_str).upper().strip()
+    is_cargo_lbl = bool(re.search(r'\bCARGO\b', s))
     if "|" in s:
         s = s.split("|")[-1].strip()
     s = re.sub(r'[\(\[].*?[\)\]]', '', s).strip()
     s = re.sub(r'[\s_\-]+NONE$', '', s).strip()
-    m_comp = re.search(r'\b(?:GATE|STAND|PARKING|RAMP|DOCK|SPOT|BAY)[\s_\-]+([A-Z]{0,4}[\s_\-]*\d+[A-Z]?)\s*$', s)
-    if m_comp:
-        s = m_comp.group(1).strip()
+    m_cargo = re.search(
+        r'\b(?:(?:RAMP|PARKING|STAND|GATE|DOCK|APRON)[\s_\-]+)?CARGO(?:[\s_\-]+(?:APRON|RAMP|STAND|PARKING))?[\s_\-]+([A-Z]{0,3}[\s_\-]*\d+[A-Z]?)\s*$',
+        s
+    )
+    if m_cargo:
+        is_cargo_lbl = True
+        s = m_cargo.group(1).strip()
     else:
-        s = re.sub(r'^(GATE|STAND|PARKING|RAMP|DOCK|SPOT|BAY)[\s_\-]*', '', s).strip()
+        m_comp = re.search(r'\b(?:GATE|STAND|PARKING|RAMP|DOCK|SPOT|BAY)[\s_\-]+([A-Z]{0,4}[\s_\-]*\d+[A-Z]?)\s*$', s)
+        if m_comp:
+            s = m_comp.group(1).strip()
+        else:
+            s = re.sub(r'^(GATE|STAND|PARKING|RAMP|DOCK|SPOT|BAY)[\s_\-]*', '', s).strip()
 
     m = re.match(r'^([A-Z]{0,3})[\s_\-]*(\d+)[\s_\-]*([A-Z]?)$', s)
     if m:
         prefix, num, suffix = m.group(1), m.group(2), m.group(3)
-        search_q = f"{prefix} {num}{suffix}".strip()
+        base_q = f"{prefix} {num}{suffix}".strip()
+        search_q = f"Cargo {base_q}".strip() if is_cargo_lbl else base_q
         return {
             "prefix": prefix,
             "number": num,
             "suffix": suffix,
-            "search_query": search_q
+            "search_query": search_q,
+            "is_cargo": is_cargo_lbl,
         }
-    return {"prefix": "", "number": s, "suffix": "", "search_query": s}
+    return {"prefix": "", "number": s, "suffix": "", "search_query": s, "is_cargo": is_cargo_lbl}
 
 
 class _CouatlRemoteClient:
@@ -425,7 +437,7 @@ class GSXArrivalAutomator:
             re.IGNORECASE | re.DOTALL
         )
         self._re_range = re.compile(
-            r'(?:GATES?|STANDS?|PARKINGS?|RAMPS?|DOCKS?)?\s*\b([A-Z]{0,3})\s*(\d+)\s*(?:\-|to|\.\.)\s*([A-Z]{0,3})\s*(\d+)\b',
+            r'(?:(?:RAMP|PARKING|STAND)\s+)?(?:GATES?|STANDS?|PARKINGS?|RAMPS?|DOCKS?|CARGO)?\s*\b([A-Z]{0,5})\s*(\d+)\s*(?:\-|to|\.\.)\s*(?:(?:RAMP|PARKING|STAND)\s+)?([A-Z]{0,5})\s*(\d+)\b',
             re.IGNORECASE
         )
 
@@ -498,30 +510,61 @@ class GSXArrivalAutomator:
         """Returns True if the GSX Pro InGamePanel directory is installed on this PC."""
         return self._find_gsx_panel_dir() is not None
 
+    def _read_status_html_airport(self) -> Tuple[float, Optional[str]]:
+        """
+        Reads the active airport ICAO from `FSDT_GSX_Panel/status.html` when available and recent.
+        GSX Pro 4.x keeps `status.html` updated live even after a graceful Couatl restart stops
+        writing to `Couatl.err`.
+        """
+        try:
+            pdir = self._find_gsx_panel_dir()
+            if not pdir:
+                return (0.0, None)
+            s_path = os.path.join(pdir, "status.html")
+            if not os.path.isfile(s_path):
+                return (0.0, None)
+            st = os.stat(s_path)
+            if (time.time() - st.st_mtime) > 1800.0:
+                return (st.st_mtime, None)
+            with open(s_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_html = f.read(4096)
+            m = re.search(r'<div[^>]*class="status-line"[^>]*>\s*([A-Z0-9]{4})\s*-\s*', raw_html)
+            if m:
+                return (st.st_mtime, m.group(1).strip().upper())
+            return (st.st_mtime, None)
+        except Exception:
+            return (0.0, None)
+
     def get_couatl_active_airport(self) -> Optional[str]:
         """
-        Inspects Couatl's live session log (`%APPDATA%\\virtuali\\Couatl.err`) to determine which
-        airport GSX Pro currently has active:
-          - Returns 4-letter ICAO (e.g. 'HEAZ', 'HECA') when `[GSX] onEnteredAirport <ICAO>` is active.
+        Determines which airport GSX Pro currently has active using `FSDT_GSX_Panel/status.html`
+        and Couatl's session log (`%APPDATA%\\virtuali\\Couatl.err`):
+          - Returns 4-letter ICAO (e.g. 'LIRF', 'HECA') when active.
           - Returns '' when Couatl is running in the current session between airports (`onExitedAirport`).
-          - Returns None if `Couatl.err` is unavailable, stale from a closed session, or Couatl stopped.
-        Prevents premature arrival GSX injection into a neighboring airport (e.g. Almaza `HEAZ` right next
-        to Cairo `HECA` RWY 05C) before Couatl transitions to the destination airport.
+          - Returns None if unavailable, stale from a closed/restarted session, or Couatl stopped.
+        Prevents premature arrival GSX injection into a neighboring airport before Couatl transitions,
+        without stalling for 60s when `Couatl.err` stops updating after a graceful Couatl restart.
         """
+        st_html_mtime, st_html_icao = self._read_status_html_airport()
         c_path = self.couatl_err_path
         if not c_path or not os.path.isfile(c_path):
-            return None
+            return st_html_icao
         try:
             st = os.stat(c_path)
+            # If live GSX `status.html` was updated more recently than `Couatl.err` and carries an ICAO,
+            # trust `status.html` immediately (handles Couatl 4.x graceful restarts where Couatl.err stops).
+            if st_html_icao and st_html_mtime > (st.st_mtime + 1.0):
+                return st_html_icao
+
             age_sec = time.time() - st.st_mtime
             if age_sec > 14400.0 and not is_process_running_win32((
                 "Couatl64_MSFS2024.exe", "Couatl64_MSFS.exe", "Couatl.exe"
             )):
-                return None
+                return st_html_icao
 
             c_mtime, c_size, c_val = self._couatl_apt_cache
             if st.st_mtime == c_mtime and st.st_size == c_size:
-                return c_val
+                return c_val if c_val is not None else st_html_icao
 
             read_limit = 1048576
             with open(c_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -538,7 +581,14 @@ class GSXArrivalAutomator:
                     stopped = False
                     saw_session_marker = True
                     continue
-                if "GSX SimStop" in raw_ln or "Stopping Application..." in raw_ln:
+                if (
+                    "GSX SimStop" in raw_ln
+                    or "Stopping Application..." in raw_ln
+                    or "Couatl is restarting gracefully" in raw_ln
+                    or "onAppQuit: GSX" in raw_ln
+                    or "disconnected from SimConnect" in raw_ln
+                    or "CleanupDone" in raw_ln
+                ):
                     active_icao = ""
                     stopped = True
                     continue
@@ -557,9 +607,9 @@ class GSXArrivalAutomator:
 
             res: Optional[str] = None if (stopped or not saw_session_marker) else active_icao
             self._couatl_apt_cache = (st.st_mtime, st.st_size, res)
-            return res
+            return res if res is not None else st_html_icao
         except Exception:
-            return None
+            return st_html_icao
 
     def is_running_or_synced_for(self, icao: str, gate: str) -> bool:
         """Returns True if an arrival sync is currently running or already completed for this exact (icao, gate)."""
@@ -1004,6 +1054,8 @@ class GSXArrivalAutomator:
             return False
         base = self._extract_gsx_gate_label(s)
         u = base.upper()
+        if re.match(r'^(?:(?:RAMP|PARKING|STAND|APRON)\s+)?CARGO\s+[A-Z]{0,3}\s*\d+[A-Z]?$', u):
+            return True
         if re.match(r'^(GATES|STANDS|PARKINGS|RAMPS|DOCKS|TERMINAL|APRON|CONCOURSE|PIER|SECTOR|AREA|CARGO|NORTH|SOUTH|EAST|WEST|MAIN|ALL)\b', u):
             return False
         if " - " in s:
@@ -1028,6 +1080,8 @@ class GSXArrivalAutomator:
         if self._is_valid_range_match(s):
             return True
         base_u = self._extract_gsx_gate_label(s).upper()
+        if re.match(r'^(?:(?:RAMP|PARKING|STAND|APRON)\s+)?CARGO\s+[A-Z]{0,3}\s*\d+[A-Z]?$', base_u):
+            return False
         if re.match(r'^(GATES|STANDS|PARKINGS|RAMPS|DOCKS|TERMINAL|APRON|CONCOURSE|PIER|SECTOR|AREA|CARGO|NORTH|SOUTH|EAST|WEST|MAIN|ALL\b|NEXT\b|MORE\b|PREVIOUS\b)', base_u):
             return True
         return False
@@ -1046,7 +1100,17 @@ class GSXArrivalAutomator:
         if not target_tok and not custom_tok and not bgl_tok:
             return None
 
-        # 1. Primary pass: exact token match OR custom profile gate label match OR BGL raw_name match
+        # 1. Primary pass: prioritize custom .py GSX rename -> MSFS BGL raw_name (when distinct
+        #    from OSM ref, e.g. LFRB OSM Stand '15' = MSFS BGL 'Parking 21') -> target_gate token.
+        custom_hit: Optional[int] = None
+        bgl_hit: Optional[int] = None
+        target_hit: Optional[int] = None
+        prefer_bgl_over_target = bool(
+            bgl_tok
+            and not custom_tok
+            and target_tok
+            and not gate_tokens_match(bgl_tok, target_tok)
+        )
         for idx, raw_lbl in indexed_opts:
             if not raw_lbl or self._is_group_or_range_label(raw_lbl):
                 continue
@@ -1054,12 +1118,20 @@ class GSXArrivalAutomator:
             cand_tok = clean_gate_token(base_lbl)
             if not cand_tok:
                 continue
-            if target_tok and gate_tokens_match(cand_tok, target_tok):
-                return idx
-            if custom_tok and gate_tokens_match(cand_tok, custom_tok):
-                return idx
-            if bgl_tok and gate_tokens_match(cand_tok, bgl_tok):
-                return idx
+            if custom_hit is None and custom_tok and gate_tokens_match(cand_tok, custom_tok):
+                custom_hit = idx
+            if bgl_hit is None and bgl_tok and gate_tokens_match(cand_tok, bgl_tok):
+                bgl_hit = idx
+            if target_hit is None and target_tok and gate_tokens_match(cand_tok, target_tok):
+                target_hit = idx
+        if custom_hit is not None:
+            return custom_hit
+        if prefer_bgl_over_target and bgl_hit is not None:
+            return bgl_hit
+        if target_hit is not None:
+            return target_hit
+        if bgl_hit is not None:
+            return bgl_hit
 
         # 2. Secondary pass: if target_gate has no distinct suffix (e.g. 'P8' or 'P8P' where suffix==prefix),
         # OR if target_gate has an OSM sub-stand letter suffix (e.g. 'P2A' / 'P2B' at LFKC) or 2-letter MARS
@@ -1067,6 +1139,7 @@ class GSXArrivalAutomator:
         want_pre = (tokens.get("prefix") or "").upper()
         want_num = (tokens.get("number") or "").upper()
         want_suf = (tokens.get("suffix") or "").upper()
+        want_is_cargo = bool(tokens.get("is_cargo") or ("CARGO" in target_tok))
         if want_num:
             pre_num_matches = []
             for idx, raw_lbl in indexed_opts:
@@ -1074,6 +1147,10 @@ class GSXArrivalAutomator:
                     continue
                 base_lbl = self._extract_gsx_gate_label(raw_lbl)
                 t = parse_gsx_gate_tokens(base_lbl)
+                cand_is_cargo = bool(t.get("is_cargo"))
+                if cand_is_cargo != want_is_cargo:
+                    if not want_is_cargo or re.match(r'^GATE\b', base_lbl, re.IGNORECASE):
+                        continue
                 if (t.get("prefix") or "").upper() == want_pre and (t.get("number") or "").upper() == want_num:
                     pre_num_matches.append((idx, (t.get("suffix") or "").upper()))
             if len(pre_num_matches) == 1:
@@ -1114,6 +1191,10 @@ class GSXArrivalAutomator:
                     continue
                 base_lbl = self._extract_gsx_gate_label(raw_lbl)
                 t = parse_gsx_gate_tokens(base_lbl)
+                cand_is_cargo = bool(t.get("is_cargo"))
+                if cand_is_cargo != want_is_cargo:
+                    if not want_is_cargo or re.match(r'^GATE\b', base_lbl, re.IGNORECASE):
+                        continue
                 cand_pre = (t.get("prefix") or "").upper()
                 if not want_pre or not cand_pre or cand_pre == want_pre:
                     if f"{t['number']}{t['suffix']}".upper() == want_num_suf:
@@ -1238,18 +1319,29 @@ class GSXArrivalAutomator:
                     n1 = int(m.group(2))
                     p2 = (m.group(3) or p1).upper()
                     n2 = int(m.group(4))
-                    if p1 in ("GATE", "GATES", "STAND", "STANDS", "PARKING", "RAMP", "DOCK"):
+                    if p1 in ("GATE", "GATES", "STAND", "STANDS", "PARKING", "RAMP", "DOCK", "CARGO"):
                         p1 = ""
-                    if p2 in ("GATE", "GATES", "STAND", "STANDS", "PARKING", "RAMP", "DOCK"):
+                    if p2 in ("GATE", "GATES", "STAND", "STANDS", "PARKING", "RAMP", "DOCK", "CARGO"):
                         p2 = p1
                     if want_prefix:
                         if p1 and p1 != want_prefix and p2 != want_prefix:
                             continue
                     else:
-                        if p1 and not re.match(r'^(GATE|STAND|PARKING|RAMP|DOCK)S?$', p1):
+                        if p1 and not re.match(r'^(GATE|STAND|PARKING|RAMP|DOCK|CARGO)S?$', p1):
                             continue
                     if min(n1, n2) <= want_num <= max(n1, n2):
                         return idx, opt
+
+        # 1B. Dedicated Cargo folder match when targeting a Cargo stand (e.g. 'Cargo', 'Ramp Cargo', 'Cargo Apron')
+        if tokens.get("is_cargo"):
+            for idx, opt in enumerate(options):
+                if not _is_candidate_group(opt):
+                    continue
+                if "(0 suitable parking" in opt.lower():
+                    continue
+                grp_u = _clean_group_title(opt).upper()
+                if re.search(r'\bCARGO\b', grp_u):
+                    return idx, opt
 
         # 2. Explicit Prefix group match (e.g. "Gate E", "Gates E", "Stand E", "Pier E", "Concourse E", "Terminal E",
         # "Terminal 4 G Gates", or parenthetical hint like "Pier A (Gates A)")
@@ -1466,7 +1558,8 @@ class GSXArrivalAutomator:
         wait_for_batc_gsx: bool = False,
         warp: bool = False,
         fallback_warp_coords: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None,
-        bgl_gate_hint: Optional[str] = None
+        bgl_gate_hint: Optional[str] = None,
+        target_coords: Optional[Tuple[Optional[float], Optional[float]]] = None
     ):
         if not target_gate or target_gate in ("N/A", "No Gate Found", "No Suitable Stand"):
             return
@@ -1505,7 +1598,7 @@ class GSXArrivalAutomator:
             args=(
                 run_id, icao, target_gate, terminal_hint, manual,
                 initial_delay_sec, wait_for_batc_gsx, warp,
-                fallback_warp_coords, bgl_gate_hint
+                fallback_warp_coords, bgl_gate_hint, target_coords
             ),
             daemon=True
         )
@@ -1551,7 +1644,8 @@ class GSXArrivalAutomator:
         wait_for_batc_gsx: bool = False,
         warp: bool = False,
         fallback_warp_coords: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None,
-        bgl_gate_hint: Optional[str] = None
+        bgl_gate_hint: Optional[str] = None,
+        target_coords: Optional[Tuple[Optional[float], Optional[float]]] = None
     ):
         if wait_for_batc_gsx:
             with self._lock:
@@ -1614,7 +1708,8 @@ class GSXArrivalAutomator:
                     return
             self._run_sequence_locked(
                 run_id, icao, target_gate, terminal_hint, manual,
-                warp=warp, fallback_warp_coords=fallback_warp_coords, bgl_gate_hint=bgl_gate_hint
+                warp=warp, fallback_warp_coords=fallback_warp_coords,
+                bgl_gate_hint=bgl_gate_hint, target_coords=target_coords
             )
 
     @staticmethod
@@ -1705,14 +1800,42 @@ class GSXArrivalAutomator:
         target_gate: str,
         tokens: Dict[str, str],
         custom_gate_label: Optional[str] = None,
-        bgl_gate_hint: Optional[str] = None
+        bgl_gate_hint: Optional[str] = None,
+        target_coords: Optional[Tuple[Optional[float], Optional[float]]] = None
     ) -> Optional[Dict[str, Any]]:
         """
         Matches `target_gate` against `state['handlerData']['airport']['parkings']` from
-        Couatl Remote API v2 using the same MARS/custom/BGL token matcher as menu options.
+        Couatl Remote API v2 using custom/BGL/OSM token matching reinforced by physical GPS
+        proximity (prevents selecting an identically numbered BGL stand 100m+ away when OSM
+        and default MSFS BGL numbering diverge, e.g. LFRB OSM Stand 15 == BGL Parking 21).
         """
         if not parkings:
             return None
+
+        def _extract_p_coords(p_obj: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+            try:
+                la = p_obj.get("lat") if p_obj.get("lat") is not None else p_obj.get("latitude")
+                lo = p_obj.get("lon") if p_obj.get("lon") is not None else p_obj.get("longitude")
+                if la is None or lo is None:
+                    pos = p_obj.get("pos") or p_obj.get("position")
+                    if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+                        la, lo = pos[0], pos[1]
+                    elif isinstance(pos, dict):
+                        la = pos.get("lat") if pos.get("lat") is not None else pos.get("latitude")
+                        lo = pos.get("lon") if pos.get("lon") is not None else pos.get("longitude")
+                if la is not None and lo is not None:
+                    return (float(la), float(lo))
+            except Exception:
+                pass
+            return None
+
+        t_lat, t_lon = (None, None)
+        if target_coords and target_coords[0] is not None and target_coords[1] is not None:
+            try:
+                t_lat, t_lon = float(target_coords[0]), float(target_coords[1])
+            except Exception:
+                t_lat, t_lon = (None, None)
+
         indexed_cands: List[Tuple[int, str]] = []
         for idx, p in enumerate(parkings):
             if not isinstance(p, dict):
@@ -1731,13 +1854,41 @@ class GSXArrivalAutomator:
                     indexed_cands.append((idx, comp))
         if not indexed_cands:
             return None
+
         m_idx = self._find_exact_gate_option(
             indexed_cands, target_gate, tokens,
             custom_gate_label=custom_gate_label, bgl_gate_hint=bgl_gate_hint
         )
-        if m_idx is not None and 0 <= m_idx < len(parkings):
-            return parkings[m_idx]
-        return None
+        matched_p = parkings[m_idx] if (m_idx is not None and 0 <= m_idx < len(parkings)) else None
+
+        # Spatial sanity check: if the matched GSX parking is far (> 45m) from target_coords
+        # (or no name matched) and another GSX parking sits directly on target_coords (<= 18m),
+        # prefer the physically co-located GSX parking so the marshaller waits where the pilot parks.
+        if t_lat is not None and t_lon is not None:
+            try:
+                from network import haversine
+                matched_d: Optional[float] = None
+                if isinstance(matched_p, dict):
+                    mc = _extract_p_coords(matched_p)
+                    if mc is not None:
+                        matched_d = haversine(t_lat, t_lon, mc[0], mc[1])
+                if matched_p is None or (matched_d is not None and matched_d > 45.0):
+                    best_spatial: Optional[Tuple[float, Dict[str, Any]]] = None
+                    for p in parkings:
+                        if not isinstance(p, dict):
+                            continue
+                        pc = _extract_p_coords(p)
+                        if pc is None:
+                            continue
+                        d_m = haversine(t_lat, t_lon, pc[0], pc[1])
+                        if d_m <= 18.0 and (best_spatial is None or d_m < best_spatial[0]):
+                            best_spatial = (d_m, p)
+                    if best_spatial is not None:
+                        return best_spatial[1]
+            except Exception:
+                pass
+
+        return matched_p
 
     def _build_gsx_search_queries(
         self,
@@ -1818,6 +1969,7 @@ class GSXArrivalAutomator:
         fallback_warp_coords: Optional[Tuple[Optional[float], Optional[float], Optional[float]]],
         try_native_warp_fallback_fn: Callable[[str], bool],
         ws_port: Optional[int] = None,
+        target_coords: Optional[Tuple[Optional[float], Optional[float]]] = None,
     ) -> str:
         """
         Drives GSX Pro headlessly over FSDT's official Couatl Remote API v2 (`ws://127.0.0.1:8744/`):
@@ -1906,7 +2058,7 @@ class GSXArrivalAutomator:
                         coalesce_deadline = min(deadline, time.time() + 0.018)
             return cmd_res
 
-        def _try_gate_select_ws(matched_p: Optional[Dict[str, Any]]) -> bool:
+        def _try_gate_select_ws(matched_p: Optional[Dict[str, Any]]) -> Tuple[bool, str]:
             gate_cands: List[str] = []
             if isinstance(matched_p, dict):
                 for k in ("uiGateName", "gate", "uiName", "bglName"):
@@ -1918,17 +2070,17 @@ class GSXArrivalAutomator:
                     gate_cands.append(str(extra).strip())
             for g_arg in gate_cands[:3]:
                 cid = _send_cmd("gate.select", {"gate": g_arg, "revokeServices": True, "force": True})
-                res = _pump_for_cmd_or_state(wait_cmd_id=cid, timeout_s=0.35, wait_for_menu_change=False)
+                res = _pump_for_cmd_or_state(wait_cmd_id=cid, timeout_s=0.45, wait_for_menu_change=False)
                 if isinstance(res, dict):
                     if res.get("ok") is True:
-                        return True
+                        return True, g_arg
                     err = res.get("error") if isinstance(res.get("error"), dict) else {}
                     ecode = str(err.get("code") or "").lower()
                     if ecode in ("already_parked", "already_selected"):
-                        return True
+                        return True, g_arg
                     if ecode in ("unknown_verb", "not_supported", "unauthorized"):
-                        return False
-            return False
+                        return False, ""
+            return False, ""
 
         def _warp_slew_and_force_gate_select(reason_str: str, matched_p: Optional[Dict[str, Any]]) -> bool:
             if not warp or not fallback_warp_coords:
@@ -1948,7 +2100,7 @@ class GSXArrivalAutomator:
             gsx_prepared = False
             if matched_p is not None and (not capabilities or "gate" in capabilities):
                 try:
-                    gsx_prepared = _try_gate_select_ws(matched_p)
+                    gsx_prepared, _ = _try_gate_select_ws(matched_p)
                 except Exception:
                     gsx_prepared = False
             if gsx_prepared:
@@ -2004,18 +2156,91 @@ class GSXArrivalAutomator:
             if same_apt_parkings:
                 matched_parking = self._match_parking_in_handler_data(
                     parkings, target_gate, tokens,
-                    custom_gate_label=custom_gate_label, bgl_gate_hint=bgl_gate_hint
+                    custom_gate_label=custom_gate_label,
+                    bgl_gate_hint=bgl_gate_hint,
+                    target_coords=target_coords,
                 )
 
             # 1. Fast atomic 1-shot `gate.select` when NOT warping (`warp=False`)
             if not warp and (not capabilities or "gate" in capabilities):
-                if _try_gate_select_ws(matched_parking):
+                sel_ok, sel_gate_arg = _try_gate_select_ws(matched_parking)
+                if sel_ok:
+                    # Wait briefly (~0.45s) for any follow-up Handling Operator or FollowMe? prompt
+                    # that GSX Pro 4.x may open right after `gate.select`, and answer it automatically
+                    # instead of blindly cancelling it with `menu.close`.
+                    def_op_re = re.compile(
+                        r'\[\s*gsx\s+choice\s*\]|\bgsx\s+choice\b|\(\s*default\s*\)|\bdefault\b',
+                        re.IGNORECASE
+                    )
+                    fu_deadline = time.time() + 0.45
+                    fu_answers = 0
+                    last_fu_sig: Any = None
+                    while time.time() < fu_deadline and fu_answers < 3 and not _is_cancelled():
+                        if not state.get("menuShown"):
+                            _pump_for_cmd_or_state(
+                                prev_sig=_menu_sig(),
+                                timeout_s=max(0.05, min(0.20, fu_deadline - time.time())),
+                                wait_for_menu_change=True,
+                            )
+                        if not state.get("menuShown"):
+                            continue
+                        cur_fu_sig = _menu_sig()
+                        if last_fu_sig is not None and cur_fu_sig == last_fu_sig:
+                            _pump_for_cmd_or_state(prev_sig=cur_fu_sig, timeout_s=0.15, wait_for_menu_change=True)
+                            if _menu_sig() == last_fu_sig:
+                                break
+                            continue
+                        m_obj = state.get("menu") if isinstance(state.get("menu"), dict) else {}
+                        m_title_l = str(m_obj.get("title") or "").lower()
+                        m_ents = m_obj.get("entries") if isinstance(m_obj.get("entries"), list) else []
+                        m_dis = m_obj.get("disabled") if isinstance(m_obj.get("disabled"), list) else []
+                        en_opts = [
+                            (i_e, str(lbl_e or "").strip())
+                            for i_e, lbl_e in enumerate(m_ents)
+                            if str(lbl_e or "").strip()
+                            and not bool(i_e < len(m_dis) and m_dis[i_e])
+                            and not self._is_forbidden_couatl_ui_option(str(lbl_e or ""))
+                        ]
+                        if not en_opts:
+                            break
+                        is_fm = (
+                            "followme" in m_title_l or "follow me" in m_title_l or "follow-me" in m_title_l
+                            or (
+                                len(en_opts) == 2
+                                and bool(re.match(r'^yes\b', en_opts[0][1], re.IGNORECASE))
+                                and bool(re.match(r'^no\b', en_opts[1][1], re.IGNORECASE))
+                            )
+                        )
+                        is_op = (
+                            "operator" in m_title_l or "handler" in m_title_l
+                            or "handling" in m_title_l or "catering" in m_title_l
+                            or (any(def_op_re.search(o) for _, o in en_opts) and "parking" not in m_title_l and "desired service" not in m_title_l)
+                        )
+                        if is_fm:
+                            pick_i = next((i_o for i_o, o_t in en_opts if re.match(r'^no\b', o_t, re.IGNORECASE)), en_opts[-1][0])
+                            last_fu_sig = cur_fu_sig
+                            cid_fu = _send_cmd("menu.pick", {"index": pick_i})
+                            _pump_for_cmd_or_state(wait_cmd_id=cid_fu, prev_sig=cur_fu_sig, timeout_s=0.45, wait_for_menu_change=True)
+                            fu_answers += 1
+                            fu_deadline = time.time() + 0.55
+                        elif is_op:
+                            pick_i = next((i_o for i_o, o_t in en_opts if def_op_re.search(o_t)), en_opts[0][0])
+                            last_fu_sig = cur_fu_sig
+                            cid_fu = _send_cmd("menu.pick", {"index": pick_i})
+                            _pump_for_cmd_or_state(wait_cmd_id=cid_fu, prev_sig=cur_fu_sig, timeout_s=0.45, wait_for_menu_change=True)
+                            fu_answers += 1
+                            fu_deadline = time.time() + 0.55
+                        else:
+                            break
                     if state.get("menuShown"):
                         try:
                             _send_cmd("menu.close")
                         except Exception:
                             pass
-                    self._log(f"Couatl Remote API v2 atomic gate.select succeeded for {icao} Stand '{target_gate}'.")
+                    self._log(
+                        f"Couatl Remote API v2 atomic gate.select succeeded for {icao} Stand '{target_gate}' "
+                        f"(gsx_arg='{sel_gate_arg}', bgl_hint='{bgl_gate_hint}', follow_ups={fu_answers})."
+                    )
                     self._finish(run_id, True, f"GSX PRO: STAND {target_gate} SYNCED ✓", "#10B981")
                     return "done"
 
@@ -2367,7 +2592,8 @@ class GSXArrivalAutomator:
         manual: bool,
         warp: bool = False,
         fallback_warp_coords: Optional[Tuple[Optional[float], Optional[float], Optional[float]]] = None,
-        bgl_gate_hint: Optional[str] = None
+        bgl_gate_hint: Optional[str] = None,
+        target_coords: Optional[Tuple[Optional[float], Optional[float]]] = None
     ):
         sc = getattr(self.hub.backend, "simconnect_manager", None)
         if not sc or not sc.connected:
@@ -2422,7 +2648,10 @@ class GSXArrivalAutomator:
                 tokens = c_tokens
         elif bgl_gate_hint:
             b_tokens = parse_gsx_gate_tokens(bgl_gate_hint)
-            if b_tokens.get("prefix") and (not tokens.get("prefix") or len(tokens.get("prefix", "")) == 2):
+            if (
+                not gate_tokens_match(bgl_gate_hint, target_gate)
+                or (b_tokens.get("prefix") and (not tokens.get("prefix") or len(tokens.get("prefix", "")) == 2))
+            ):
                 tokens = b_tokens
 
         couatl_apt_init = self.get_couatl_active_airport()
@@ -2432,8 +2661,8 @@ class GSXArrivalAutomator:
 
         self._log(
             f"Starting GSX sync (run={run_id}, manual={manual}, warp={warp}) for {icao} Stand '{target_gate}' "
-            f"(token='{target_tok}', couatl_airport='{couatl_apt_init}', custom_folder='{custom_folder}', "
-            f"custom_gate='{custom_gate_label}', panel_dir='{panel_dir}')"
+            f"(token='{target_tok}', bgl_hint='{bgl_gate_hint}', couatl_airport='{couatl_apt_init}', "
+            f"custom_folder='{custom_folder}', custom_gate='{custom_gate_label}', panel_dir='{panel_dir}')"
         )
 
         # Engage FSDT's official headless remote-control flag (`L:FSDT_GSX_SET_REMOTECONTROL = 1`)
@@ -2460,6 +2689,7 @@ class GSXArrivalAutomator:
                 fallback_warp_coords=fallback_warp_coords,
                 try_native_warp_fallback_fn=_try_native_warp_fallback,
                 ws_port=getattr(self, "_ws_port_override", None),
+                target_coords=target_coords,
             )
             if ws_status == "done":
                 return
@@ -2480,11 +2710,25 @@ class GSXArrivalAutomator:
                 fallback_warp_coords=fallback_warp_coords,
                 _try_native_warp_fallback=_try_native_warp_fallback,
             )
+        except Exception as exc:
+            import traceback
+            self._log(
+                f"Unexpected error during GSX sync (run={run_id}) for {icao} Stand '{target_gate}': "
+                f"{exc}\n{traceback.format_exc().strip()}"
+            )
+            self._finish(run_id, False, "GSX PRO: SYNC ERROR (CLICK RETRY)", "#EF4444")
         finally:
+            # Guarantee `self._running` is never left stuck True if this run exits early or unexpectedly,
+            # so `L:FSDT_GSX_SET_REMOTECONTROL` is ALWAYS cleanly released back to 0.0!
+            with self._lock:
+                if run_id == self._active_run_id and self._running:
+                    self._running = False
+                    self._last_finish_ts = time.time()
+
             def _release_remote_control_flag():
                 try:
                     with self._lock:
-                        if self._running:
+                        if self._running and self._active_run_id != run_id:
                             return
                     if sc and sc.connected:
                         sc.set_lvar("L:FSDT_GSX_SET_REMOTECONTROL", 0.0)
@@ -3210,19 +3454,19 @@ class BeyondATCWatcher:
 
         self._re_cpdlc_stand = re.compile(r'^\s*Stand Number:\s*([A-Z0-9\s\-_]+)$', re.IGNORECASE)
         self._re_clearance_req_stand = re.compile(
-            r'\[Instruction\].*?\b(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+([A-Z]{0,4}\s*\d+[A-Z]?)\s*,\s*request\s+(?:IFR\s+clearance|pushback|startup|taxi)',
+            r'\[Instruction\].*?\b(?:(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+((?:Cargo\s+)?[A-Z]{0,4}\s*\d+[A-Z]?)|(Cargo\s+[A-Z]{0,3}\s*\d+[A-Z]?))\s*,\s*request\s+(?:IFR\s+clearance|pushback|startup|taxi)',
             re.IGNORECASE
         )
         self._re_instruction_gate = re.compile(
-            r'\[Instruction\].*?\b(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+([A-Z]{0,4}\s*\d+[A-Z]?)\b.*?\btaxi\b',
+            r'\[Instruction\].*?\b(?:(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+((?:Cargo\s+)?[A-Z]{0,4}\s*\d+[A-Z]?)|(Cargo\s+[A-Z]{0,3}\s*\d+[A-Z]?))\b.*?\btaxi\b',
             re.IGNORECASE
         )
         self._re_taxi_to_gate = re.compile(
-            r'\[Instruction\].*?\b(?:taxi|proceed|continue|reassigned|assigned|change|expect|approved)\s+(?:to\s+|for\s+)?(?:(?:Terminal|Apron|Pier|Concourse|North|South|East|West|Main|Cargo)\s+[A-Z0-9]{1,3}\s+)*(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+([A-Z]{0,4}\s*\d+[A-Z]?)\b',
+            r'\[Instruction\].*?\b(?:taxi|proceed|continue|reassigned|assigned|change|expect|approved)\s+(?:to\s+|for\s+)?(?:(?:Terminal|Apron|Pier|Concourse|North|South|East|West|Main|Cargo)\s+[A-Z0-9]{1,3}\s+)*(?:(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+((?:Cargo\s+)?[A-Z]{0,4}\s*\d+[A-Z]?)|(Cargo\s+[A-Z]{0,3}\s*\d+[A-Z]?))\b',
             re.IGNORECASE
         )
         self._re_gate_approved = re.compile(
-            r'\[Instruction\].*?\b(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+([A-Z]{0,4}\s*\d+[A-Z]?)\s+(?:is\s+)?(?:approved|assigned|confirmed)\b',
+            r'\[Instruction\].*?\b(?:(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+((?:Cargo\s+)?[A-Z]{0,4}\s*\d+[A-Z]?)|(Cargo\s+[A-Z]{0,3}\s*\d+[A-Z]?))\s+(?:is\s+)?(?:approved|assigned|confirmed)\b',
             re.IGNORECASE
         )
         self._re_instruction_rwy = re.compile(
@@ -3242,7 +3486,7 @@ class BeyondATCWatcher:
             re.IGNORECASE
         )
         self._re_player_req_arr_gate = re.compile(
-            r'\[Instruction\].*?\brequest\s+(?:progressive\s+)?taxi\s+to\s+(?!allocated\b)(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+([A-Z]{0,4}[\s_\-]*\d+[A-Z]?)\b',
+            r'\[Instruction\].*?\brequest\s+(?:progressive\s+)?taxi\s+to\s+(?!allocated\b)(?:(?:(?:Gate|Stand|Ramp|Parking|Dock)\s+)+((?:Cargo\s+)?[A-Z]{0,4}[\s_\-]*\d+[A-Z]?)|(Cargo\s+[A-Z]{0,3}[\s_\-]*\d+[A-Z]?))\b',
             re.IGNORECASE
         )
 
@@ -3553,7 +3797,7 @@ class BeyondATCWatcher:
             # 3a. Check if player is requesting IFR clearance from a specific stand
             m_req_stand = self._re_clearance_req_stand.search(line)
             if m_req_stand:
-                gate_raw = m_req_stand.group(1).strip()
+                gate_raw = (m_req_stand.group(1) or m_req_stand.group(2) or "").strip()
                 self.batc_dep_gate = gate_raw
                 if self._is_matching_active_flight() and self.batc_dep_icao and gate_raw:
                     self.hub.on_external_atc_gate_detected(
@@ -3568,7 +3812,7 @@ class BeyondATCWatcher:
             # ('[Instruction] Beeline 3033, request taxi to Gate 142.')
             m_req_arr = self._re_player_req_arr_gate.search(line)
             if m_req_arr:
-                gate_raw = m_req_arr.group(1).strip()
+                gate_raw = (m_req_arr.group(1) or m_req_arr.group(2) or "").strip()
                 if gate_raw and self.batc_arr_icao:
                     self.batc_arr_gate = gate_raw
                     self._expecting_taxi_instruction = True
@@ -3624,7 +3868,7 @@ class BeyondATCWatcher:
                     self.hub.on_external_atc_taxi_via_detected(via_phase, via_icao, via_tokens, GateSource.BEYOND_ATC)
 
             if m_taxi:
-                gate_raw = m_taxi.group(1).strip()
+                gate_raw = (m_taxi.group(1) or m_taxi.group(2) or "").strip()
                 # If preceded by TaxiToGateInstructionFinal, or matches 'taxi to Stand/Gate', or aircraft is near arrival, treat as arrival
                 if self._expecting_taxi_instruction or m_taxi_to_gate:
                     phase = "arrival"
@@ -3730,6 +3974,8 @@ class SayIntentionsWatcher:
         self._last_json_assigned_gate: Dict[str, str] = {"departure": "", "arrival": ""}
         self._last_observed_rwy: Dict[str, str] = {"departure": "", "arrival": ""}
         self._last_observed_via: Dict[str, List[str]] = {"departure": [], "arrival": []}
+        self._last_full_taxi_path: Dict[str, List[List[float]]] = {"departure": [], "arrival": []}
+        self._last_taxi_path_tail_by_phase: Dict[str, Any] = {"departure": None, "arrival": None}
         self._last_taxi_path_sig: Any = None
         self._last_sapi_pushed: Dict[str, str] = {"departure": "", "arrival": ""}
         self._sapi_confirmed_gate: Dict[str, str] = {"departure": "", "arrival": ""}
@@ -3803,6 +4049,8 @@ class SayIntentionsWatcher:
         self._last_json_assigned_gate = {"departure": "", "arrival": ""}
         self._last_observed_rwy = {"departure": "", "arrival": ""}
         self._last_observed_via = {"departure": [], "arrival": []}
+        self._last_full_taxi_path = {"departure": [], "arrival": []}
+        self._last_taxi_path_tail_by_phase = {"departure": None, "arrival": None}
         self._sapi_confirmed_gate = {"departure": "", "arrival": ""}
         self._sapi_push_attempts = {"departure": 0, "arrival": 0}
         self._last_sapi_retry_ts = 0.0
@@ -3993,8 +4241,8 @@ class SayIntentionsWatcher:
         if not getattr(self, "_in_resync", False):
             if sig == self._last_taxi_path_sig:
                 return
-            # When SayIntentions merely trims passed breadcrumbs from the front of the active taxi_path during taxiing,
-            # ignore the prefix-only shrink so we don't stall on O(P*T) projection or reset `atc_taxi_via` mid-taxi.
+            # When SayIntentions trims passed breadcrumbs or slides tp[0] forward during taxiing,
+            # ignore prefix-only shrink if the destination tail signature is unchanged.
             prev_tail = getattr(self, "_last_taxi_path_tail_sig", None)
             prev_len = getattr(self, "_last_taxi_path_len", 0)
             if prev_tail is not None and tail_sig == prev_tail and 0 < len(tp) < prev_len:
@@ -4117,57 +4365,133 @@ class SayIntentionsWatcher:
                                 force_override=True
                             )
 
-            # 3. Project taxi_path points onto taxiways in `chart` (including unnamed ways as competitors
-            #    so breadcrumbs on unnamed apron taxilanes never snap sideways onto curved side-exit fillets)
+            # 3. Extract raw GPS polyline of `taxi_path` and guard against mid-taxi sliding-nose / partial overwrites
+            raw_tp_pts: List[Tuple[float, float, Optional[float]]] = []
+            for idx_p, pt_obj in enumerate(tp):
+                pt = (pt_obj or {}).get("point") or {}
+                if pt.get("lat") is None or pt.get("lon") is None:
+                    continue
+                plat = float(pt["lat"])
+                plon = float(pt["lon"])
+                phdg = float(pt_obj["heading"]) if (pt_obj or {}).get("heading") is not None else None
+                if not raw_tp_pts or haversine_m(raw_tp_pts[-1][0], raw_tp_pts[-1][1], plat, plon) >= 1.5:
+                    raw_tp_pts.append((plat, plon, phdg))
+            if len(raw_tp_pts) < 2:
+                return
+
+            prev_full_pts = self._last_full_taxi_path.get(phase) or []
+            prev_phase_tail = self._last_taxi_path_tail_by_phase.get(phase)
+            if (
+                not getattr(self, "_in_resync", False)
+                and prev_full_pts
+                and prev_phase_tail == tail_sig
+                and self._last_observed_via.get(phase)
+                and len(raw_tp_pts) <= len(prev_full_pts) + 1
+            ):
+                # Check if all current points still lie along the already-captured full SayIntentions corridor (<= 38m).
+                # This protects the full ordered `via` sequence even when SayIntentions slides `tp[0]` forward at constant length!
+                from taxi_router import point_to_segment_projection
+                is_sub_corridor = True
+                for plat_chk, plon_chk, _ in raw_tp_pts[::max(1, len(raw_tp_pts) // 12)]:
+                    min_d_prev = min(
+                        point_to_segment_projection(
+                            plat_chk, plon_chk,
+                            prev_full_pts[k_p][0], prev_full_pts[k_p][1],
+                            prev_full_pts[k_p + 1][0], prev_full_pts[k_p + 1][1]
+                        )[3]
+                        for k_p in range(len(prev_full_pts) - 1)
+                    )
+                    if min_d_prev > 38.0:
+                        is_sub_corridor = False
+                        break
+                if is_sub_corridor:
+                    return
+
+            # 4. Project densified `taxi_path` samples onto connected taxiway graph edges (ignoring stand bays & dead-ends)
             all_twys = chart.get("taxiways") or []
             if not any(str(t.get("ref") or "").strip() for t in all_twys):
                 return
 
             import math
             cos_ref = max(0.15, math.cos(math.radians(lat0)))
-            lon_pad = 0.00032 / cos_ref
+            lon_pad = 0.00038 / cos_ref
             seg_candidates = []
-            for t in all_twys:
-                raw_ref = str(t.get("ref") or "").strip().upper()
-                tw_type = str(t.get("type") or "taxiway").strip().lower()
-                # Ignore numeric stand-bay numbers on taxilanes (e.g. '18', '19', '20' stand lead-ins)
-                ref = "" if (tw_type == "taxilane" and raw_ref.isdigit()) else raw_ref
-                pts = t.get("points") or []
-                for i in range(len(pts) - 1):
-                    la0_s, lo0_s = float(pts[i][0]), float(pts[i][1])
-                    la1_s, lo1_s = float(pts[i + 1][0]), float(pts[i + 1][1])
-                    seg_brg = bearing_deg(la0_s, lo0_s, la1_s, lo1_s)
-                    seg_candidates.append((
-                        ref, la0_s, lo0_s, la1_s, lo1_s, seg_brg,
-                        min(la0_s, la1_s) - 0.00032, max(la0_s, la1_s) + 0.00032,
-                        min(lo0_s, lo1_s) - lon_pad, max(lo0_s, lo1_s) + lon_pad,
-                    ))
 
-            raw_hits: List[str] = []
-            for idx, pt_obj in enumerate(tp):
-                pt = (pt_obj or {}).get("point") or {}
-                if pt.get("lat") is None or pt.get("lon") is None:
-                    continue
-                plat, plon = float(pt["lat"]), float(pt["lon"])
-                hdg = pt_obj.get("heading")
-                if hdg is not None:
-                    hdg = float(hdg)
-                elif idx + 1 < len(tp):
-                    nxt = (tp[idx + 1] or {}).get("point") or {}
-                    if nxt.get("lat") is not None and nxt.get("lon") is not None:
-                        hdg = bearing_deg(plat, plon, float(nxt["lat"]), float(nxt["lon"]))
+            tr_inst = getattr(self.hub.backend, "taxi_router", None)
+            graph = tr_inst._get_or_build_graph(chart) if (tr_inst and chart.get("runways")) else None
+            if graph and graph.get("nodes") and graph.get("adj"):
+                g_nodes = graph["nodes"]
+                g_adj = graph["adj"]
+                g_bay_nodes = graph.get("stand_bay_nodes") or set()
+                for u_g, edges_g in g_adj.items():
+                    la0_s, lo0_s = g_nodes[u_g]
+                    deg_u = len(edges_g)
+                    for v_g, _, _, raw_ref_g, etype_g in edges_g:
+                        if u_g >= v_g or etype_g == "runway":
+                            continue
+                        la1_s, lo1_s = g_nodes[v_g]
+                        deg_v = len(g_adj.get(v_g, ()))
+                        near_ends = (
+                            min(haversine_m(la0_s, lo0_s, lat0, lon0), haversine_m(la0_s, lo0_s, latn, lonn)) <= 90.0
+                        )
+                        if not near_ends:
+                            if u_g in g_bay_nodes or v_g in g_bay_nodes:
+                                continue
+                            if deg_u <= 1 or deg_v <= 1:
+                                continue
+                        r_str = str(raw_ref_g or "").strip().upper()
+                        ref = "" if (etype_g == "taxilane" and r_str.isdigit()) else r_str
+                        seg_brg = bearing_deg(la0_s, lo0_s, la1_s, lo1_s)
+                        seg_candidates.append((
+                            ref, la0_s, lo0_s, la1_s, lo1_s, seg_brg,
+                            min(la0_s, la1_s) - 0.00038, max(la0_s, la1_s) + 0.00038,
+                            min(lo0_s, lo1_s) - lon_pad, max(lo0_s, lo1_s) + lon_pad,
+                        ))
+            else:
+                for t in all_twys:
+                    if t.get("is_stand_leadin"):
+                        continue
+                    raw_ref = str(t.get("ref") or "").strip().upper()
+                    tw_type = str(t.get("type") or "taxiway").strip().lower()
+                    ref = "" if (tw_type == "taxilane" and raw_ref.isdigit()) else raw_ref
+                    pts = t.get("points") or []
+                    for i in range(len(pts) - 1):
+                        la0_s, lo0_s = float(pts[i][0]), float(pts[i][1])
+                        la1_s, lo1_s = float(pts[i + 1][0]), float(pts[i + 1][1])
+                        seg_brg = bearing_deg(la0_s, lo0_s, la1_s, lo1_s)
+                        seg_candidates.append((
+                            ref, la0_s, lo0_s, la1_s, lo1_s, seg_brg,
+                            min(la0_s, la1_s) - 0.00038, max(la0_s, la1_s) + 0.00038,
+                            min(lo0_s, lo1_s) - lon_pad, max(lo0_s, lo1_s) + lon_pad,
+                        ))
 
+            # Densify `raw_tp_pts` every ~20m so short intermediate connector links between BGL nodes are never skipped
+            dense_samples: List[Tuple[float, float, float, float]] = []
+            for k_tp in range(len(raw_tp_pts) - 1):
+                la_a, lo_a, hdg_a = raw_tp_pts[k_tp]
+                la_b, lo_b, _ = raw_tp_pts[k_tp + 1]
+                seg_d = haversine_m(la_a, lo_a, la_b, lo_b)
+                seg_hdg = bearing_deg(la_a, lo_a, la_b, lo_b) if seg_d >= 1.5 else (hdg_a or 0.0)
+                n_sub = max(1, int(math.ceil(seg_d / 20.0)))
+                step_d = seg_d / float(n_sub)
+                for s_i in range(n_sub):
+                    fr = s_i / float(n_sub)
+                    dense_samples.append((la_a + fr * (la_b - la_a), lo_a + fr * (lo_b - lo_a), seg_hdg, step_d))
+            last_la, last_lo, last_h = raw_tp_pts[-1]
+            dense_samples.append((last_la, last_lo, last_h if last_h is not None else (dense_samples[-1][2] if dense_samples else 0.0), 0.0))
+
+            runs: List[List[Any]] = []  # [[ref_str, span_m, hit_count], ...]
+            prev_best_ref: str = ""
+            for plat, plon, hdg, step_m in dense_samples:
                 best_ref = None
-                best_score = 22.0
+                best_score = 26.0
                 for ref, la0_s, lo0_s, la1_s, lo1_s, seg_brg, min_la, max_la, min_lo, max_lo in seg_candidates:
                     if plat < min_la or plat > max_la or plon < min_lo or plon > max_lo:
                         continue
-                    axial_diff = 0.0
-                    if hdg is not None:
-                        diff = abs((hdg - seg_brg + 180.0) % 360.0 - 180.0)
-                        axial_diff = min(diff, 180.0 - diff)
-                        if axial_diff > 55.0:
-                            continue
+                    diff = abs((hdg - seg_brg + 180.0) % 360.0 - 180.0)
+                    axial_diff = min(diff, 180.0 - diff)
+                    if axial_diff > 58.0:
+                        continue
                     dx_s = (lo1_s - lo0_s) * cos_ref
                     dy_s = la1_s - la0_s
                     seg_l2 = dx_s * dx_s + dy_s * dy_s
@@ -4179,30 +4503,44 @@ class SayIntentionsWatcher:
                     slat = la0_s + t_proj * dy_s
                     slon = lo0_s + t_proj * (lo1_s - lo0_s)
                     d = haversine_m(plat, plon, slat, slon)
-                    sc = d + axial_diff * 0.15 + (0.0 if ref else 2.2)
+                    cont_bonus = -2.8 if (ref and ref == prev_best_ref) else 0.0
+                    sc = d + axial_diff * 0.14 + (0.0 if ref else 2.4) + cont_bonus
                     if sc < best_score:
                         best_score = sc
                         best_ref = ref
                 if best_ref:
-                    raw_hits.append(best_ref)
+                    prev_best_ref = best_ref
+                    if runs and runs[-1][0] == best_ref:
+                        runs[-1][1] += step_m
+                        runs[-1][2] += 1
+                    else:
+                        runs.append([best_ref, step_m, 1])
 
-            seq: List[str] = []
-            for r in raw_hits:
-                if not seq or seq[-1] != r:
-                    seq.append(r)
+            # Collapse ONLY genuine short perpendicular intersection spikes (A -> X -> A where X is 1 ref & <34m),
+            # while preserving legitimate re-entries (e.g. A -> Q -> S2 -> A or INNER -> LINK2 -> OUTER -> LINK5 -> INNER)
+            changed_runs = True
+            while changed_runs and len(runs) >= 3:
+                changed_runs = False
+                for idx_r in range(len(runs) - 2):
+                    if runs[idx_r][0] == runs[idx_r + 2][0] and runs[idx_r + 1][1] < 34.0 and runs[idx_r + 1][2] <= 2:
+                        runs[idx_r][1] += runs[idx_r + 1][1] + runs[idx_r + 2][1]
+                        runs[idx_r][2] += runs[idx_r + 1][2] + runs[idx_r + 2][2]
+                        del runs[idx_r + 1:idx_r + 3]
+                        changed_runs = True
+                        break
 
-            # Collapse perpendicular crossing sandwiches (A -> ... -> A => A)
-            via_tokens: List[str] = []
-            i = 0
-            while i < len(seq):
-                r = seq[i]
-                via_tokens.append(r)
-                last_idx = max(j for j in range(i, len(seq)) if seq[j] == r)
-                i = last_idx + 1
+            via_tokens: List[str] = [r_item[0] for r_item in runs if r_item[0]]
+            si_path_coords: List[List[float]] = [[round(p[0], 6), round(p[1], 6)] for p in raw_tp_pts]
 
-            if via_tokens and self._last_observed_via.get(phase) != via_tokens:
-                self._last_observed_via[phase] = list(via_tokens)
-                self.hub.on_external_atc_taxi_via_detected(phase, target_icao, via_tokens, GateSource.SAY_INTENTIONS)
+            if via_tokens:
+                self._last_full_taxi_path[phase] = si_path_coords
+                self._last_taxi_path_tail_by_phase[phase] = tail_sig
+                if self._last_observed_via.get(phase) != via_tokens or getattr(self, "_in_resync", False):
+                    self._last_observed_via[phase] = list(via_tokens)
+                    self.hub.on_external_atc_taxi_via_detected(
+                        phase, target_icao, via_tokens, GateSource.SAY_INTENTIONS,
+                        taxi_path_coords=si_path_coords
+                    )
         except Exception as exc:
             print(f"[SayIntentionsWatcher] taxi_path parse warning: {exc}")
 
@@ -4339,12 +4677,26 @@ class SayIntentionsWatcher:
                             force_override=True
                         )
 
-                    # 4. If `taxi_path` has not already populated via_tokens, check explicit 'via ...' in outgoing_message
+                    # 4. Check explicit 'via ...' in outgoing_message without overwriting a fuller active sequence with a partial continuation
                     if "taxi" in out_msg.lower() and "via " in out_msg.lower():
                         via_toks = self.hub.batc_watcher._extract_taxi_via_tokens(out_msg)
-                        if via_toks and not self._last_observed_via.get(msg_phase):
-                            self._last_observed_via[msg_phase] = list(via_toks)
-                            self.hub.on_external_atc_taxi_via_detected(msg_phase, msg_icao, via_toks, GateSource.SAY_INTENTIONS)
+                        if via_toks:
+                            cur_via = self._last_observed_via.get(msg_phase) or []
+                            has_tp_corridor = bool(self._last_full_taxi_path.get(msg_phase))
+                            cur_norms = [re.sub(r'[\s_\-]+', '', str(x).upper()) for x in cur_via]
+                            new_norms = [re.sub(r'[\s_\-]+', '', str(x).upper()) for x in via_toks]
+                            # Ignore partial mid-taxi subset/suffix reminders ("continue taxi via S7") when full route is already active
+                            is_partial_subset = bool(
+                                cur_norms
+                                and len(new_norms) < len(cur_norms)
+                                and all(n in cur_norms for n in new_norms)
+                            )
+                            if not is_partial_subset and (not has_tp_corridor or new_norms != cur_norms):
+                                if not has_tp_corridor:
+                                    self._last_observed_via[msg_phase] = list(via_toks)
+                                    self.hub.on_external_atc_taxi_via_detected(
+                                        msg_phase, msg_icao, via_toks, GateSource.SAY_INTENTIONS
+                                    )
             except Exception:
                 pass
             finally:
@@ -4371,6 +4723,8 @@ class SayIntentionsWatcher:
                 self._last_json_assigned_gate = {"departure": "", "arrival": ""}
                 self._last_observed_rwy = {"departure": "", "arrival": ""}
                 self._last_observed_via = {"departure": [], "arrival": []}
+                self._last_full_taxi_path = {"departure": [], "arrival": []}
+                self._last_taxi_path_tail_by_phase = {"departure": None, "arrival": None}
                 self._last_taxi_path_sig = None
                 self.hub.clear_inactive_atc_source(GateSource.SAY_INTENTIONS)
             else:
@@ -4388,6 +4742,8 @@ class SayIntentionsWatcher:
                 self._cached_flight_json = None
                 self._last_observed_rwy = {"departure": "", "arrival": ""}
                 self._last_observed_via = {"departure": [], "arrival": []}
+                self._last_full_taxi_path = {"departure": [], "arrival": []}
+                self._last_taxi_path_tail_by_phase = {"departure": None, "arrival": None}
                 self._last_taxi_path_sig = None
                 self.hub._user_overridden_rwy = {"departure": None, "arrival": None}
 
@@ -5450,16 +5806,53 @@ class InteroperabilityHub:
                 if self.gsx_injection_task:
                     self.gsx_injection_task["status"] = "INJECTING"
             wait_batc = bool(decision.source == GateSource.BEYOND_ATC and (decision.batc_handles_gsx or self._batc_gsx_arr))
+            bgl_hint, t_coords = self._resolve_gsx_bgl_hint_and_coords("arrival", decision.icao, decision.gate_id)
             self.gsx_automator.start_arrival_sync(
                 icao=decision.icao,
                 target_gate=decision.gate_id,
                 terminal_hint=term_hint,
                 manual=(decision.source == GateSource.USER_MANUAL),
                 initial_delay_sec=0.0,
-                wait_for_batc_gsx=wait_batc
+                wait_for_batc_gsx=wait_batc,
+                bgl_gate_hint=bgl_hint,
+                target_coords=t_coords,
             )
         else:
             self.gsx_automator.set_armed(decision.icao, decision.gate_id)
+
+    def _resolve_gsx_bgl_hint_and_coords(
+        self,
+        phase: str,
+        icao: str,
+        gate_id: str,
+    ) -> Tuple[Optional[str], Optional[Tuple[float, float]]]:
+        """
+        Resolves the underlying MSFS BGL stand name (`raw_name`, e.g. '21' for LFRB OSM Stand '15')
+        and physical stand GPS coordinates so GSX Pro always prepares the exact concrete stand
+        where the pilot will park rather than a same-numbered BGL stand elsewhere on the apron.
+        """
+        bgl_hint: Optional[str] = None
+        t_coords: Optional[Tuple[float, float]] = None
+        try:
+            fd = self.backend.current_flight_data or {}
+            apt = fd.get(phase) or {}
+            fb_lat = apt.get("lat")
+            fb_lon = apt.get("lon")
+            if fb_lat is not None and fb_lon is not None:
+                t_coords = (float(fb_lat), float(fb_lon))
+            if hasattr(self.backend, "resolve_stand_in_airport_db"):
+                _, r_coords, g_meta = self.backend.resolve_stand_in_airport_db(
+                    icao, gate_id, fallback_lat=fb_lat, fallback_lon=fb_lon
+                )
+                if r_coords and r_coords[0] is not None and r_coords[1] is not None:
+                    t_coords = (float(r_coords[0]), float(r_coords[1]))
+                if isinstance(g_meta, dict) and g_meta.get("raw_name"):
+                    raw_n = str(g_meta.get("raw_name") or "").strip()
+                    if raw_n:
+                        bgl_hint = raw_n
+        except Exception:
+            pass
+        return bgl_hint, t_coords
 
     def _get_distance_to_arrival_m(self) -> Optional[float]:
         sc = getattr(self.backend, "simconnect_manager", None)
@@ -5574,13 +5967,16 @@ class InteroperabilityHub:
             wait_batc = bool(dec and dec.source == GateSource.BEYOND_ATC and (dec.batc_handles_gsx or self._batc_gsx_arr))
 
         if icao and target_gate:
+            bgl_hint, t_coords = self._resolve_gsx_bgl_hint_and_coords("arrival", icao, target_gate)
             self.gsx_automator.start_arrival_sync(
                 icao=icao,
                 target_gate=target_gate,
                 terminal_hint=term_hint,
                 manual=False,
                 initial_delay_sec=1.5,
-                wait_for_batc_gsx=wait_batc
+                wait_for_batc_gsx=wait_batc,
+                bgl_gate_hint=bgl_hint,
+                target_coords=t_coords,
             )
 
     def trigger_manual_gsx_sync(self, phase: str = "arrival") -> Dict[str, Any]:
@@ -5606,12 +6002,15 @@ class InteroperabilityHub:
         if phase == "departure":
             if not self._is_aircraft_on_ground_at_phase("departure"):
                 return {"status": "not_at_departure"}
+            bgl_hint, t_coords = self._resolve_gsx_bgl_hint_and_coords("departure", icao, gate_id)
             self.gsx_automator.start_arrival_sync(
                 icao=icao,
                 target_gate=gate_id,
                 terminal_hint=term_hint,
                 manual=True,
-                warp=False
+                warp=False,
+                bgl_gate_hint=bgl_hint,
+                target_coords=t_coords,
             )
             self._emit_gate_toast(
                 phase="departure",
@@ -5669,12 +6068,15 @@ class InteroperabilityHub:
                 "status": "INJECTING"
             }
 
+        bgl_hint, t_coords = self._resolve_gsx_bgl_hint_and_coords("arrival", icao, gate_id)
         self.gsx_automator.start_arrival_sync(
             icao=icao,
             target_gate=gate_id,
             terminal_hint=term_hint,
             manual=True,
-            warp=False
+            warp=False,
+            bgl_gate_hint=bgl_hint,
+            target_coords=t_coords,
         )
         self._emit_gate_toast(
             phase="arrival",
@@ -5768,6 +6170,7 @@ class InteroperabilityHub:
                     cur_dec.source = GateSource.STANDALONE_GF
                 if not apt.get("custom_taxi_mode") and apt.get("atc_taxi_via") and source in (GateSource.BEYOND_ATC, GateSource.SAY_INTENTIONS):
                     apt["atc_taxi_via"] = None
+                    apt["atc_taxi_path"] = None
                     changed_route = True
                 if changed_route:
                     self.backend.set_active_runway(phase, apt.get("selected_runway"), manual=False)
@@ -5814,10 +6217,17 @@ class InteroperabilityHub:
             if cur_rwy != rwy_clean:
                 self.backend.set_active_runway(phase, rwy_clean, manual=False)
 
-    def on_external_atc_taxi_via_detected(self, phase: str, icao: str, via_tokens: List[str], source: GateSource):
+    def on_external_atc_taxi_via_detected(
+        self,
+        phase: str,
+        icao: str,
+        via_tokens: List[str],
+        source: GateSource,
+        taxi_path_coords: Optional[List[List[float]]] = None,
+    ):
         """
-        Invoked when BeyondATC issues a ground taxi clearance with explicit 'via ...' taxiways/links
-        (e.g. 'via B, A, OUTER, LINK4, INNER'). Updates apt['atc_taxi_via'] and recomputes A* taxi route.
+        Invoked when BeyondATC or SayIntentions issues a ground taxi clearance with explicit 'via ...'
+        taxiways/links or GPS `taxi_path`. Updates apt['atc_taxi_via'] / apt['atc_taxi_path'] and recomputes A* route.
         """
         if not via_tokens or phase not in ("departure", "arrival"):
             return
@@ -5829,18 +6239,28 @@ class InteroperabilityHub:
             icao_u = str(apt.get("icao") or "").strip().upper()
             if icao and icao_u != icao.strip().upper():
                 return
-            apt["atc_runway_source"] = source.value
-            apt["runway_source"] = source.value
-            cur_dec = self.active_decision.get(phase)
-            apt["gate_source"] = source.value
-            apt["gate_source_key"] = source.name
-            if cur_dec:
-                cur_dec.source = source
-            if apt.get("atc_taxi_via") == via_tokens and not apt.get("custom_taxi_mode"):
-                return
-            apt["custom_taxi_mode"] = False
-            apt["atc_taxi_via"] = list(via_tokens)
-            self.backend.set_active_runway(phase, apt.get("selected_runway"), manual=False)
+            route_lock = getattr(self.backend, "_route_calc_lock", None)
+            if route_lock is None:
+                self.backend._route_calc_lock = threading.RLock()
+                route_lock = self.backend._route_calc_lock
+            with route_lock:
+                if apt.get("custom_taxi_mode"):
+                    # Do not let BeyondATC / SayIntentions overwrite manual user taxiway picks
+                    return
+                apt["atc_runway_source"] = source.value
+                apt["runway_source"] = source.value
+                cur_dec = self.active_decision.get(phase)
+                apt["gate_source"] = source.value
+                apt["gate_source_key"] = source.name
+                if cur_dec:
+                    cur_dec.source = source
+                new_path = list(taxi_path_coords) if taxi_path_coords else None
+                if apt.get("atc_taxi_via") == via_tokens and apt.get("atc_taxi_path") == new_path and not apt.get("custom_taxi_mode"):
+                    return
+                apt["custom_taxi_mode"] = False
+                apt["atc_taxi_via"] = list(via_tokens)
+                apt["atc_taxi_path"] = new_path
+                self.backend.set_active_runway(phase, apt.get("selected_runway"), manual=False)
 
     def on_external_atc_gate_detected(self, phase: str, icao: str, raw_gate: str,
                                       source: GateSource,
@@ -5903,7 +6323,35 @@ class InteroperabilityHub:
 
             prioritize_atc = bool(self.config.settings.get("prioritize_ai_atc", True))
 
-            if force_override or prioritize_atc or current is None:
+            # Protect Cargo flights from silent AI ATC overwrites onto passenger jetway gates
+            # (very common for Cargo VAs using fictional callsigns unrecognized by BeyondATC / SayIntentions)
+            cargo_jetway_conflict = False
+            is_cargo_fl = bool(
+                fd.get("is_cargo_flight")
+                or self.config.settings.get("force_cargo_mode", False)
+            )
+            if is_cargo_fl and not force_override and current is not None:
+                atc_meta = gate_meta or {}
+                atc_has_jw = bool(atc_meta.get("has_jetway", False))
+                atc_term_l = str(atc_meta.get("terminal") or "").lower()
+                atc_is_cargo = bool(
+                    atc_meta.get("is_cargo", False)
+                    or "cargo" in str(resolved_gate or "").lower()
+                    or "cargo" in atc_term_l
+                    or "freight" in atc_term_l
+                    or "fret" in atc_term_l
+                )
+                cur_term_l = str(apt.get("terminal") or "").lower()
+                cur_is_cargo_safe = bool(
+                    not bool(apt.get("has_jetway", False))
+                    or apt.get("is_cargo", False)
+                    or "cargo" in str(current.gate_id or "").lower()
+                    or "cargo" in cur_term_l
+                )
+                if atc_has_jw and not atc_is_cargo and cur_is_cargo_safe:
+                    cargo_jetway_conflict = True
+
+            if (force_override or prioritize_atc or current is None) and not cargo_jetway_conflict:
                 self._apply_gate_decision(
                     phase=phase,
                     icao=icao,
@@ -5914,7 +6362,7 @@ class InteroperabilityHub:
                     batc_handles_gsx=batc_handles
                 )
             else:
-                # Prioritize_AI_ATC is False -> Prompt user to choose!
+                # Prioritize_AI_ATC is False OR Cargo Mode protected against a passenger jetway override
                 self.state[phase] = HubState.ATC_CONFLICT_PENDING
                 self.pending_conflict = {
                     "id": int(time.time() * 1000),
@@ -5926,8 +6374,18 @@ class InteroperabilityHub:
                     "atc_source_key": source.name,
                     "atc_lat": resolved_coords[0] if resolved_coords else lat,
                     "atc_lon": resolved_coords[1] if resolved_coords else lon,
-                    "batc_handles_gsx": batc_handles
+                    "batc_handles_gsx": batc_handles,
+                    "cargo_protection": cargo_jetway_conflict,
                 }
+                if cargo_jetway_conflict:
+                    self._emit_gate_toast(
+                        phase=phase,
+                        icao=icao_u,
+                        gate_id=current.gate_id,
+                        source=current.source,
+                        event_type="CARGO_PROTECTED",
+                        custom_msg=f"Cargo Mode kept Stand {current.gate_id} (ignored {source.value} jetway {resolved_gate})",
+                    )
 
     def resolve_conflict(self, choice: str) -> Dict[str, Any]:
         """
@@ -6175,7 +6633,8 @@ class InteroperabilityHub:
                 wait_for_batc_gsx=False,
                 warp=True,
                 fallback_warp_coords=(lat, lon, stand_hdg),
-                bgl_gate_hint=bgl_raw_hint
+                bgl_gate_hint=bgl_raw_hint,
+                target_coords=(lat, lon) if (lat is not None and lon is not None) else None,
             )
             self._emit_gate_toast(
                 phase=phase,

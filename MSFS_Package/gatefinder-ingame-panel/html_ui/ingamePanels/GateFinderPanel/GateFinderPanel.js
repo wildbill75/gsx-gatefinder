@@ -44,12 +44,320 @@ class GSXGateFinderPanel extends TemplateElement {
         this.currentData = null;
         this.rawCharts = {};
         this.fastCharts = {};
+        this.chartStandRevs = {};
         this.lastSidebarSig = "";
         this.lastChartSig = "";
         this.initialSizeResetDone = false;
         this.standHitboxes = [];
         this.rwyHitboxes = [];
         this.twyHitboxes = [];
+        this.sidebarCollapsed = false;
+        this._lastToolbarStateSig = "";
+        this.panelUiScaleSteps = [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5];
+        this.panelUiScale = 1.0;
+        this._userDraggedSidebar = false;
+        this._taxiViaInFlight = false;
+        this._taxiViaQueue = [];
+        this._clientTaxiVia = { departure: null, arrival: null };
+        this._clientTaxiViaIcao = { departure: "", arrival: "" };
+    }
+
+    getUiScale() {
+        if (window.IS_MSFS_EFB_APP) return 1.0;
+        let s = Number(this.panelUiScale || 1.0);
+        return (isFinite(s) && s >= 1.0 && s <= 2.5) ? s : 1.0;
+    }
+
+    scPx(baseVal, scaleOverride) {
+        let s = (scaleOverride !== undefined && scaleOverride !== null) ? scaleOverride : this.getUiScale();
+        return (Math.round(baseVal * s * 10) / 10) + "px";
+    }
+
+    loadSavedPanelUiScale() {
+        if (window.IS_MSFS_EFB_APP) return 1.0;
+        let raw = null;
+        try {
+            if (typeof GetStoredData === "function") {
+                let v = GetStoredData("GF_PANEL_UI_SCALE");
+                if (v !== null && v !== undefined && String(v).trim() !== "") raw = v;
+            }
+        } catch (e) {}
+        if (raw === null) {
+            try {
+                if (window.localStorage) {
+                    let v2 = window.localStorage.getItem("gf_panel_ui_scale");
+                    if (v2 !== null && v2 !== undefined && String(v2).trim() !== "") raw = v2;
+                }
+            } catch (e) {}
+        }
+        let parsed = parseFloat(raw);
+        if (!isFinite(parsed) || parsed < 1.0 || parsed > 2.5) return 1.0;
+        let steps = this.panelUiScaleSteps || [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5];
+        let best = steps[0];
+        let bestD = Math.abs(parsed - best);
+        for (let i = 1; i < steps.length; i++) {
+            let d = Math.abs(parsed - steps[i]);
+            if (d < bestD) { bestD = d; best = steps[i]; }
+        }
+        return best;
+    }
+
+    savePanelUiScale(val) {
+        let strVal = String(val);
+        try {
+            if (typeof SetStoredData === "function") SetStoredData("GF_PANEL_UI_SCALE", strVal);
+        } catch (e) {}
+        try {
+            if (window.localStorage) window.localStorage.setItem("gf_panel_ui_scale", strVal);
+        } catch (e) {}
+    }
+
+    stepPanelUiScale(delta) {
+        if (window.IS_MSFS_EFB_APP) return;
+        let steps = this.panelUiScaleSteps || [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5];
+        let cur = this.getUiScale();
+        let curIdx = 0;
+        let bestD = 999;
+        for (let i = 0; i < steps.length; i++) {
+            let d = Math.abs(steps[i] - cur);
+            if (d < bestD) { bestD = d; curIdx = i; }
+        }
+        let nextIdx = Math.max(0, Math.min(steps.length - 1, curIdx + delta));
+        if (nextIdx !== curIdx) {
+            this._userDraggedSidebar = false;
+            this.applyPanelUiScale(steps[nextIdx], true);
+        }
+    }
+
+    applyPanelUiScale(scaleVal, persist) {
+        if (window.IS_MSFS_EFB_APP) return;
+        let s = Number(scaleVal);
+        if (!isFinite(s)) s = 1.0;
+        s = Math.max(1.0, Math.min(2.5, Math.round(s * 100) / 100));
+        this.panelUiScale = s;
+        if (persist) {
+            this.savePanelUiScale(s);
+        }
+
+        let btnDown = this.querySelector("#BtnUiScaleDown");
+        let btnUp = this.querySelector("#BtnUiScaleUp");
+        let btnPct = this.querySelector("#BtnUiScaleReset");
+        if (btnPct) {
+            btnPct.textContent = Math.round(s * 100) + "%";
+            btnPct.classList.toggle("scaled", s > 1.01);
+        }
+        if (btnDown) btnDown.classList.toggle("disabled", s <= 1.01);
+        if (btnUp) btnUp.classList.toggle("disabled", s >= 2.49);
+
+        // Update Lido vector chart tag scale proportionally for VR legibility
+        window.GF_STAND_TAG_SCALE = (s > 1.01) ? Math.min(1.75, 1.0 + (s - 1.0) * 0.55) : 1.0;
+
+        // Inject/update dynamic scale stylesheet ONLY when scaled (> 100%) to guarantee 0 visual diff at 100%
+        let stEl = document.getElementById("GFPanelUiScaleStyle");
+        if (s <= 1.01) {
+            if (stEl) stEl.textContent = "";
+        } else {
+            if (!stEl) {
+                stEl = document.createElement("style");
+                stEl.id = "GFPanelUiScaleStyle";
+                (document.head || this).appendChild(stEl);
+            }
+            let px = (v, mult) => (Math.round(v * (mult || s) * 10) / 10) + "px";
+            let hdrFontS = Math.min(2.0, s);
+            let hdrBoxS = 1.0 + (s - 1.0) * 0.48;
+            let padS = 1.0 + (s - 1.0) * 0.45;
+            let spS = 1.0 + (s - 1.0) * 0.45;
+            let scaleBtnS = Math.min(1.28, s);
+            let btnS = Math.min(1.55, s);
+            let modalS = Math.min(1.75, s);
+            let wrapPhaseCss = s >= 1.45 ? "flex-wrap: wrap !important;" : "";
+            let wrapTopBarCss = s >= 1.4 ? "flex-wrap: wrap !important;" : "";
+            stEl.textContent = `
+                gsx-gatefinder-panel.is-ingame-panel .header-row {
+                    min-height: ${px(56, hdrBoxS)} !important;
+                    padding: ${px(7, padS)} ${px(12, padS)} !important;
+                    margin-bottom: ${px(8, spS)} !important;
+                    flex-wrap: wrap !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .flight-pills {
+                    flex-wrap: wrap !important;
+                    align-items: center !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .airline-wide-logo {
+                    width: ${px(92, hdrBoxS)} !important;
+                    height: ${px(40, hdrBoxS)} !important;
+                    margin-right: ${px(10, spS)} !important;
+                    margin-top: ${px(3, spS)} !important;
+                    margin-bottom: ${px(3, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .pill-badge {
+                    min-height: ${px(40, hdrBoxS)} !important;
+                    height: auto !important;
+                    padding: ${px(7, padS)} ${px(15, padS)} !important;
+                    font-size: ${px(14.5, hdrFontS)} !important;
+                    line-height: 1.15 !important;
+                    margin-right: ${px(9, spS)} !important;
+                    margin-top: ${px(3, spS)} !important;
+                    margin-bottom: ${px(3, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .pill-badge:last-child {
+                    margin-right: 0 !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .phase-card {
+                    min-height: ${px(52, hdrBoxS)} !important;
+                    padding: ${px(7, padS)} ${px(12, padS)} !important;
+                    ${wrapPhaseCss}
+                }
+                gsx-gatefinder-panel.is-ingame-panel #TabDep {
+                    margin-right: ${px(8, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .phase-title {
+                    font-size: ${px(15, hdrFontS)} !important;
+                    margin-right: ${px(12, spS)} !important;
+                    margin-top: ${px(3, spS)} !important;
+                    margin-bottom: ${px(3, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .phase-mini-pill {
+                    min-height: ${px(36, hdrBoxS)} !important;
+                    height: auto !important;
+                    min-width: ${px(58, hdrBoxS)} !important;
+                    padding: ${px(6, padS)} ${px(13, padS)} !important;
+                    font-size: ${px(14, hdrFontS)} !important;
+                    line-height: 1.15 !important;
+                    margin-right: ${px(8, spS)} !important;
+                    margin-top: ${px(3, spS)} !important;
+                    margin-bottom: ${px(3, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .phase-mini-pill:last-child {
+                    margin-right: 0 !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .efb-card {
+                    padding: ${px(12, padS)} ${px(12, padS)} !important;
+                    margin-bottom: ${px(9, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .efb-card:last-child {
+                    margin-bottom: 0 !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .panel-scale-controls {
+                    margin-left: ${px(10, spS)} !important;
+                    margin-top: ${px(3, spS)} !important;
+                    margin-bottom: ${px(3, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .panel-scale-btn,
+                gsx-gatefinder-panel.is-ingame-panel .panel-scale-pct {
+                    min-height: ${px(34, scaleBtnS)} !important;
+                    height: ${px(34, scaleBtnS)} !important;
+                    font-size: ${px(13, scaleBtnS)} !important;
+                    padding: 0 ${px(9, scaleBtnS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .panel-scale-btn {
+                    min-width: ${px(34, scaleBtnS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .panel-scale-pct {
+                    min-width: ${px(50, scaleBtnS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel #BtnUiScaleReset,
+                gsx-gatefinder-panel.is-ingame-panel #BtnUiScaleUp {
+                    margin-left: ${px(6, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .chart-top-bar {
+                    min-height: ${px(48, btnS)} !important;
+                    padding: ${px(6, padS)} ${px(12, padS)} !important;
+                    ${wrapTopBarCss}
+                }
+                gsx-gatefinder-panel.is-ingame-panel .sc-status-pill {
+                    height: ${px(34, btnS)} !important;
+                    font-size: ${px(12.5, btnS)} !important;
+                    padding: 0 ${px(13, padS)} !important;
+                    margin-right: ${px(8, spS)} !important;
+                    margin-top: ${px(2, spS)} !important;
+                    margin-bottom: ${px(2, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .chart-toolbar {
+                    flex-wrap: wrap !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .chart-btn {
+                    min-width: ${px(42, btnS)} !important;
+                    min-height: ${px(34, btnS)} !important;
+                    height: ${px(34, btnS)} !important;
+                    padding: 0 ${px(12, padS)} !important;
+                    font-size: ${px(13, btnS)} !important;
+                    margin-left: ${px(7, spS)} !important;
+                    margin-top: ${px(2, spS)} !important;
+                    margin-bottom: ${px(2, spS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .chart-btn:first-child {
+                    margin-left: 0 !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .map-collapsed-apt-title {
+                    font-size: ${px(14, btnS)} !important;
+                    max-width: 560px !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .chart-footer-hint {
+                    font-size: ${px(9, Math.min(1.75, s))} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .status-message-box .status-title {
+                    font-size: ${px(22, modalS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .status-message-box .status-text {
+                    font-size: ${px(15, modalS)} !important;
+                    max-width: ${Math.round(480 * modalS)}px !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .status-message-box .status-hint {
+                    font-size: ${px(13, modalS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .atc-modal-card {
+                    max-width: ${Math.min(720, Math.round(390 * modalS))}px !important;
+                    padding: ${px(14, modalS)} ${px(16, modalS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .atc-modal-header {
+                    font-size: ${px(11, modalS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .atc-modal-text {
+                    font-size: ${px(12, modalS)} !important;
+                }
+                gsx-gatefinder-panel.is-ingame-panel .atc-modal-btn {
+                    font-size: ${px(11, modalS)} !important;
+                    padding: ${px(7, modalS)} ${px(10, modalS)} !important;
+                }
+            `;
+        }
+
+        // Proportionally widen #LeftSidebar so larger VR text breathes without hiding the map
+        let leftSb = this.querySelector("#LeftSidebar");
+        let workspace = this.querySelector("#WorkspaceArea");
+        if (leftSb && !this._userDraggedSidebar) {
+            if (s <= 1.01) {
+                leftSb.style.removeProperty("width");
+                leftSb.style.removeProperty("min-width");
+            } else {
+                let wsW = (workspace && workspace.getBoundingClientRect().width) || window.innerWidth || 1200;
+                let wantW = Math.round(320 * Math.min(2.05, s));
+                let maxAllowed = Math.max(300, Math.floor(wsW * 0.62));
+                let effW = Math.min(wantW, maxAllowed);
+                let effMinW = Math.min(effW, Math.round(268 * Math.min(1.5, s)));
+                leftSb.style.setProperty("width", effW + "px", "important");
+                leftSb.style.setProperty("min-width", effMinW + "px", "important");
+            }
+        }
+
+        // Invalidate cached DOM signatures & re-render smoothly
+        this.lastSidebarSig = "";
+        ["#TabDep", "#TabArr", "#TrafficPillsContainer", "#InFlightStandbyOverlay"].forEach(sel => {
+            let el = this.querySelector(sel);
+            if (el) el.removeAttribute("data-key");
+        });
+        let cpWrap = this.querySelector("#ClearancePillsContainer");
+        if (cpWrap) cpWrap.removeAttribute("data-sig");
+
+        if (this.currentData) {
+            this.renderData(this.currentData, true);
+        }
+        requestAnimationFrame(() => {
+            this.updateCanvasMetrics();
+            this.lastBaseKey = "";
+            this.drawChart();
+        });
     }
 
     sanitizeText(str) {
@@ -241,40 +549,90 @@ class GSXGateFinderPanel extends TemplateElement {
                 flex-shrink: 0 !important;
                 box-sizing: border-box !important;
                 overflow-y: auto !important;
+                scrollbar-width: none !important;
+            }
+            .left-sidebar::-webkit-scrollbar {
+                width: 0px !important;
+                height: 0px !important;
+                display: none !important;
             }
             .sidebar-splitter {
-                width: 10px !important;
+                position: relative !important;
+                width: 14px !important;
                 flex-shrink: 0 !important;
                 cursor: ew-resize !important;
                 display: flex !important;
                 align-items: center !important;
                 justify-content: center !important;
                 user-select: none !important;
+                -webkit-user-select: none !important;
+                z-index: 35 !important;
             }
             .sidebar-splitter-grip {
-                width: 4px !important;
-                height: 58px !important;
-                border-radius: 2px !important;
-                background-color: #2B303B !important;
-                transition: background-color 0.15s ease !important;
+                display: none !important;
             }
-            .sidebar-splitter:hover .sidebar-splitter-grip,
-            .sidebar-splitter.dragging .sidebar-splitter-grip {
-                background-color: #38BDF8 !important;
+            .sidebar-toggle-handle {
+                position: absolute !important;
+                left: 50% !important;
+                top: 50% !important;
+                transform: translate(-50%, -50%) !important;
+                width: 18px !important;
+                height: 44px !important;
+                display: flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                cursor: pointer !important;
+                z-index: 42 !important;
+                pointer-events: auto !important;
+                touch-action: manipulation !important;
+                user-select: none !important;
+                -webkit-user-select: none !important;
+                background: transparent !important;
+                border: none !important;
+            }
+            .sidebar-toggle-handle polygon {
+                fill: #64748B !important;
+            }
+            .sidebar-toggle-handle:hover polygon {
+                fill: #CBD5E1 !important;
+            }
+            gsx-gatefinder-panel.sidebar-collapsed .left-sidebar,
+            body.sidebar-collapsed gsx-gatefinder-panel .left-sidebar {
+                display: none !important;
+            }
+            gsx-gatefinder-panel.sidebar-collapsed .sidebar-splitter,
+            body.sidebar-collapsed gsx-gatefinder-panel .sidebar-splitter {
+                display: flex !important;
+                width: 16px !important;
+                cursor: default !important;
+            }
+            gsx-gatefinder-panel.sidebar-collapsed .sidebar-splitter-grip,
+            body.sidebar-collapsed gsx-gatefinder-panel .sidebar-splitter-grip {
+                display: none !important;
+            }
+            .map-collapsed-apt-title {
+                display: none;
+                align-items: center !important;
+                color: #ffffff !important;
+                font-size: 14px !important;
+                font-weight: 800 !important;
+                margin-left: 10px !important;
+                padding: 0 8px !important;
+                white-space: nowrap !important;
+                overflow: hidden !important;
+                text-overflow: ellipsis !important;
+                max-width: 380px !important;
+            }
+            gsx-gatefinder-panel.sidebar-collapsed .map-collapsed-apt-title,
+            body.sidebar-collapsed gsx-gatefinder-panel .map-collapsed-apt-title {
+                display: inline-flex !important;
+            }
+            #TrafficPillsContainer {
+                scrollbar-width: none !important;
             }
             #TrafficPillsContainer::-webkit-scrollbar {
-                width: 6px;
-            }
-            #TrafficPillsContainer::-webkit-scrollbar-track {
-                background: rgba(18, 20, 26, 0.4);
-                border-radius: 3px;
-            }
-            #TrafficPillsContainer::-webkit-scrollbar-thumb {
-                background: #2B303B;
-                border-radius: 3px;
-            }
-            #TrafficPillsContainer::-webkit-scrollbar-thumb:hover {
-                background: #578DA8;
+                width: 0px !important;
+                display: none !important;
             }
             .efb-card {
                 background-color: #1B1E24 !important;
@@ -304,6 +662,9 @@ class GSXGateFinderPanel extends TemplateElement {
                 min-height: 0 !important;
             }
             .chart-top-bar {
+                position: relative !important;
+                z-index: 65 !important;
+                pointer-events: auto !important;
                 min-height: 50px !important;
                 background-color: #1B1E24 !important;
                 display: flex !important;
@@ -325,10 +686,18 @@ class GSXGateFinderPanel extends TemplateElement {
                 white-space: nowrap !important;
             }
             .chart-toolbar {
+                position: relative !important;
+                z-index: 66 !important;
+                pointer-events: auto !important;
                 display: flex !important;
                 align-items: center !important;
             }
             .chart-btn {
+                position: relative !important;
+                z-index: 67 !important;
+                pointer-events: auto !important;
+                touch-action: manipulation !important;
+                -webkit-user-select: none !important;
                 display: inline-flex !important;
                 align-items: center !important;
                 justify-content: center !important;
@@ -346,6 +715,53 @@ class GSXGateFinderPanel extends TemplateElement {
                 white-space: nowrap !important;
                 margin-left: 6px !important;
             }
+            .panel-scale-controls {
+                display: inline-flex !important;
+                align-items: center !important;
+                flex-shrink: 0 !important;
+                margin-left: 12px !important;
+                user-select: none !important;
+                -webkit-user-select: none !important;
+            }
+            .panel-scale-btn,
+            .panel-scale-pct {
+                display: inline-flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                min-height: 34px !important;
+                height: 34px !important;
+                background-color: #2B303B !important;
+                color: #E2E8F0 !important;
+                border: 1px solid rgba(255, 255, 255, 0.12) !important;
+                border-radius: 7px !important;
+                font-size: 13px !important;
+                font-weight: 800 !important;
+                cursor: pointer !important;
+                box-sizing: border-box !important;
+                white-space: nowrap !important;
+                touch-action: manipulation !important;
+            }
+            #BtnUiScaleReset,
+            #BtnUiScaleUp {
+                margin-left: 6px !important;
+            }
+            .panel-scale-btn {
+                min-width: 36px !important;
+                padding: 0 10px !important;
+            }
+            .panel-scale-pct {
+                min-width: 52px !important;
+                padding: 0 10px !important;
+                color: #94A3B8 !important;
+            }
+            .panel-scale-pct.scaled {
+                color: #38BDF8 !important;
+                border-color: rgba(56, 189, 248, 0.55) !important;
+            }
+            .panel-scale-btn.disabled {
+                opacity: 0.42 !important;
+                cursor: default !important;
+            }
             .chart-btn:first-child {
                 margin-left: 0 !important;
             }
@@ -361,7 +777,7 @@ class GSXGateFinderPanel extends TemplateElement {
 
         function forceTitle() {
             self.classList.add("is-ingame-panel");
-            let verStr = (self.currentData && self.currentData.app_version) ? String(self.currentData.app_version) : "2.1.0";
+            let verStr = (self.currentData && self.currentData.app_version) ? String(self.currentData.app_version) : "2.1.5";
             let fullTitle = "GATEFINDER V" + verStr.replace(/^V/i, "");
             let ui = document.querySelector("ingame-ui");
             if (ui) {
@@ -441,12 +857,42 @@ class GSXGateFinderPanel extends TemplateElement {
     init() {
         this._lastPollTs = 0;
         this._fetchInFlight = false;
+        this._fetchStartedAt = 0;
+        this._fetchReqSeq = 0;
+        this._lastFlightSig = "";
         this._backendDisconnected = false;
         this.injectCoreStyles();
         this.setupInteractions();
-        this.fetchCurrentData();
+
+        window.addEventListener("blur", () => {
+            this.isDragging = false;
+        });
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                this.isDragging = false;
+                this.fetchCurrentData(true);
+            }
+        });
+        window.addEventListener("message", (ev) => {
+            let d = ev && ev.data;
+            if (d && typeof d === "object" && d.type === "GF_FORCE_REFRESH") {
+                this.isDragging = false;
+                this.lastSidebarSig = "";
+                this.lastChartSig = "";
+                this.lastBaseKey = "";
+                this.fetchCurrentData(true);
+            }
+        });
+
+        this.fetchCurrentData(true);
         setInterval(() => {
             let now = Date.now();
+            if (this.isDragging && this._lastDragActivityTs && (now - this._lastDragActivityTs) > 4000) {
+                this.isDragging = false;
+            }
+            if (this._fetchInFlight && this._fetchStartedAt && (now - this._fetchStartedAt) > 4500) {
+                this._fetchInFlight = false;
+            }
             let uAc = (this.currentData && this.currentData.user_aircraft) || null;
             let isAirborne = Boolean(uAc && uAc.connected && uAc.on_ground === false);
             let hzCfg = (this.currentData && this.currentData.map_follow_refresh_hz) ? parseInt(this.currentData.map_follow_refresh_hz, 10) : 10;
@@ -456,7 +902,7 @@ class GSXGateFinderPanel extends TemplateElement {
             let minInterval = (isAirborne || this._backendDisconnected) ? 3000 : groundInterval;
             if ((now - (this._lastPollTs || 0)) >= minInterval) {
                 this._lastPollTs = now;
-                this.fetchCurrentData();
+                this.fetchCurrentData(false);
             }
         }, 50);
     }
@@ -550,16 +996,18 @@ class GSXGateFinderPanel extends TemplateElement {
     showAirborneDepartureLockedToast() {
         let efb = this.querySelector("#EFBContainer") || this;
         let toast = this.querySelector("#AirborneLockedToast");
+        let isFenix = Boolean(window.IS_FENIX_EFB_APP);
         if (!toast) {
             toast = document.createElement("div");
             toast.id = "AirborneLockedToast";
-            toast.style.cssText =
-                "position:absolute;top:52px;left:50%;transform:translateX(-50%);" +
-                "background:#2B303B;color:#fbbf24;" +
-                "font-size:11px;font-weight:700;padding:7px 16px;border-radius:8px;" +
-                "z-index:80;pointer-events:none;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.45);";
             efb.appendChild(toast);
         }
+        toast.style.cssText =
+            "position:absolute;top:" + (isFenix ? "74px" : "56px") + ";left:50%;transform:translateX(-50%);" +
+            "background:#2B303B;color:#fbbf24;" +
+            "font-size:" + (isFenix ? "22px" : "14.5px") + ";font-weight:800;" +
+            "padding:" + (isFenix ? "14px 28px" : "10px 22px") + ";border-radius:" + (isFenix ? "10px" : "8px") + ";" +
+            "z-index:120;pointer-events:none;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,0.60);";
         toast.innerText = "IN FLIGHT  |  Departure chart locked while airborne (Arrival diagram active).";
         toast.style.display = "block";
         if (this._airborneToastTimer) clearTimeout(this._airborneToastTimer);
@@ -724,6 +1172,8 @@ class GSXGateFinderPanel extends TemplateElement {
                         }
                     });
                     this.currentData = d;
+                    if (d.departure) this.syncClientTaxiViaFromApt("departure", d.departure);
+                    if (d.arrival) this.syncClientTaxiViaFromApt("arrival", d.arrival);
                     this.initialFitDone = false;
                     this.lastSidebarSig = "";
                     this.lastChartSig = "";
@@ -739,14 +1189,116 @@ class GSXGateFinderPanel extends TemplateElement {
         }
     }
 
-    requestTaxiViaChange(params) {
-        if (!this.currentData) return;
-        let qs = "phase=" + encodeURIComponent(this.activePhase);
-        if (params.action) qs += "&action=" + encodeURIComponent(params.action);
-        if (params.toggle) qs += "&toggle=" + encodeURIComponent(params.toggle);
-        if (params.remove) qs += "&remove=" + encodeURIComponent(params.remove);
+    syncClientTaxiViaFromApt(phase, aptData) {
+        if (!phase || !aptData) return;
+        let icaoU = String(aptData.icao || "").trim().toUpperCase();
+        this._clientTaxiViaIcao[phase] = icaoU;
+        if (aptData.custom_taxi_mode && Array.isArray(aptData.atc_taxi_via)) {
+            this._clientTaxiVia[phase] = aptData.atc_taxi_via
+                .map(x => String(x || "").trim().toUpperCase())
+                .filter(Boolean);
+        } else {
+            this._clientTaxiVia[phase] = null;
+        }
+    }
 
-        fetch(this.getApiBase() + "/api/set_taxi_via?" + qs)
+    requestTaxiViaChange(params) {
+        if (!this.currentData || !params) return;
+        let phase = this.activePhase;
+        let aptData = this.currentData[phase];
+        if (!aptData) return;
+
+        let curIcao = String(aptData.icao || "").trim().toUpperCase();
+        if (this._clientTaxiViaIcao[phase] !== curIcao) {
+            this.syncClientTaxiViaFromApt(phase, aptData);
+        }
+
+        let qs = "phase=" + encodeURIComponent(phase);
+        if (params.action === "auto") {
+            this._clientTaxiVia[phase] = null;
+            aptData.custom_taxi_mode = false;
+            aptData.atc_taxi_via = null;
+            qs += "&action=auto";
+        } else if (params.action === "clear") {
+            this._clientTaxiVia[phase] = [];
+            aptData.custom_taxi_mode = true;
+            aptData.atc_taxi_via = [];
+            qs += "&action=clear";
+        } else if (params.toggle) {
+            let twyU = String(params.toggle).trim().toUpperCase();
+            let twyNorm = twyU.replace(/[\s_\-]+/g, "");
+            if (!Array.isArray(this._clientTaxiVia[phase])) {
+                this._clientTaxiVia[phase] = [twyU];
+            } else {
+                let nextList = this._clientTaxiVia[phase].slice();
+                let lastNorm = nextList.length > 0
+                    ? String(nextList[nextList.length - 1]).replace(/[\s_\-]+/g, "").toUpperCase()
+                    : "";
+                if (lastNorm && lastNorm === twyNorm) {
+                    nextList.pop();
+                } else {
+                    nextList.push(twyU);
+                }
+                this._clientTaxiVia[phase] = nextList;
+            }
+            aptData.custom_taxi_mode = true;
+            aptData.atc_taxi_via = this._clientTaxiVia[phase].slice();
+            qs += "&via=" + encodeURIComponent(this._clientTaxiVia[phase].join(","));
+        } else if (typeof params.removeIdx === "number" && isFinite(params.removeIdx)) {
+            let baseList = Array.isArray(this._clientTaxiVia[phase])
+                ? this._clientTaxiVia[phase].slice()
+                : (((aptData.taxi_route && Array.isArray(aptData.taxi_route.taxiway_sequence))
+                    ? aptData.taxi_route.taxiway_sequence
+                    : (Array.isArray(aptData.atc_taxi_via) ? aptData.atc_taxi_via : []))
+                    .map(x => String(x || "").trim().toUpperCase())
+                    .filter(Boolean));
+            let rmIdx = Math.floor(params.removeIdx);
+            if (rmIdx >= 0 && rmIdx < baseList.length) {
+                baseList.splice(rmIdx, 1);
+            }
+            this._clientTaxiVia[phase] = baseList;
+            aptData.custom_taxi_mode = true;
+            aptData.atc_taxi_via = baseList.slice();
+            qs += "&via=" + encodeURIComponent(baseList.join(","));
+        } else if (params.remove) {
+            let remNorm = String(params.remove).trim().toUpperCase().replace(/[\s_\-]+/g, "");
+            let baseList = Array.isArray(this._clientTaxiVia[phase])
+                ? this._clientTaxiVia[phase].slice()
+                : (((aptData.taxi_route && Array.isArray(aptData.taxi_route.taxiway_sequence))
+                    ? aptData.taxi_route.taxiway_sequence
+                    : (Array.isArray(aptData.atc_taxi_via) ? aptData.atc_taxi_via : []))
+                    .map(x => String(x || "").trim().toUpperCase())
+                    .filter(Boolean));
+            for (let i = baseList.length - 1; i >= 0; i--) {
+                if (String(baseList[i]).replace(/[\s_\-]+/g, "").toUpperCase() === remNorm) {
+                    baseList.splice(i, 1);
+                    break;
+                }
+            }
+            this._clientTaxiVia[phase] = baseList;
+            aptData.custom_taxi_mode = true;
+            aptData.atc_taxi_via = baseList.slice();
+            qs += "&via=" + encodeURIComponent(baseList.join(","));
+        } else {
+            return;
+        }
+
+        // Immediate optimistic feedback so rapid clicks / VR jitter never feel dropped
+        try {
+            this.updateLiveSidebarElements(aptData, this.currentData);
+            this.scheduleDraw();
+        } catch (e) {}
+
+        this._taxiViaQueue.push({ phase: phase, qs: qs });
+        this._drainTaxiViaQueue();
+    }
+
+    _drainTaxiViaQueue() {
+        if (this._taxiViaInFlight || !this._taxiViaQueue || this._taxiViaQueue.length === 0) return;
+        let job = this._taxiViaQueue.shift();
+        this._taxiViaInFlight = true;
+
+        fetch(this.getApiBase() + "/api/set_taxi_via?" + job.qs)
             .then(r => r.json())
             .then(d => {
                 ["departure", "arrival"].forEach(ph => {
@@ -754,13 +1306,24 @@ class GSXGateFinderPanel extends TemplateElement {
                         d[ph].chart_data = this.rawCharts[d[ph].icao];
                     }
                 });
-                this.currentData = d;
-                this.lastSidebarSig = "";
-                this.lastChartSig = "";
-                this.renderData(d, false);
-                this.scheduleDraw();
+                // Only apply response to UI once all queued rapid clicks have settled
+                if (this._taxiViaQueue.length === 0) {
+                    this.currentData = d;
+                    if (d.departure) this.syncClientTaxiViaFromApt("departure", d.departure);
+                    if (d.arrival) this.syncClientTaxiViaFromApt("arrival", d.arrival);
+                    this.lastSidebarSig = "";
+                    this.lastChartSig = "";
+                    this.renderData(d, false);
+                    this.scheduleDraw();
+                }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+                this._taxiViaInFlight = false;
+                if (this._taxiViaQueue.length > 0) {
+                    this._drainTaxiViaQueue();
+                }
+            });
     }
 
     requestStandChange(chosenGate) {
@@ -835,7 +1398,8 @@ class GSXGateFinderPanel extends TemplateElement {
             "padding:11px 13px;min-width:230px;box-shadow:0 8px 24px rgba(0,0,0,0.85);" +
             "box-sizing:border-box;display:block;";
 
-        let titleTxt = "STAND " + sh.ref;
+        let dispLbl = sh.displayLabel || sh.ref;
+        let titleTxt = "STAND " + dispLbl;
         if (sh.terminal) {
             titleTxt += "  |  " + this.sanitizeText(String(sh.terminal).toUpperCase());
         }
@@ -850,9 +1414,9 @@ class GSXGateFinderPanel extends TemplateElement {
                 '<span id="BtnCloseStandCtx" style="font-size:13px;font-weight:700;color:#94A3B8;cursor:pointer;padding:2px 6px;border-radius:5px;">X</span>' +
             '</div>' +
             '<div style="font-size:11.5px;font-weight:700;color:#38BDF8;margin-bottom:10px;">' + subHdrTxt + '</div>' +
-            '<div id="BtnWarpStandCtx" style="display:flex;align-items:center;justify-content:center;height:36px;background-color:#0284C7;color:#FFFFFF;font-size:13px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;margin-bottom:' + (sh.isAssigned ? '2px' : '7px') + ';">' + planeSvg + '<span>Reposition Aircraft to ' + sh.ref + '</span></div>' +
+            '<div id="BtnWarpStandCtx" style="display:flex;align-items:center;justify-content:center;height:36px;background-color:#0284C7;color:#FFFFFF;font-size:13px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;margin-bottom:' + (sh.isAssigned ? '2px' : '7px') + ';">' + planeSvg + '<span>Reposition Aircraft to ' + dispLbl + '</span></div>' +
             (!sh.isAssigned
-                ? '<div id="BtnSelectStandCtx" style="display:flex;align-items:center;justify-content:center;height:32px;background-color:#1E293B;color:#E2E8F0;font-size:12.5px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;">Select Stand ' + sh.ref + ' Only</div>'
+                ? '<div id="BtnSelectStandCtx" style="display:flex;align-items:center;justify-content:center;height:32px;background-color:#1E293B;color:#E2E8F0;font-size:12.5px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;">Select Stand ' + dispLbl + ' Only</div>'
                 : '');
 
         let btnClose = modal.querySelector("#BtnCloseStandCtx");
@@ -937,30 +1501,52 @@ class GSXGateFinderPanel extends TemplateElement {
         let mx = clientX - rect.left;
         let my = clientY - rect.top;
 
-        // 1. Check Runway Threshold Circle Hitboxes first
+        // 1. Hit-test both Runway Threshold Circles and Taxiway Badges by closest pixel distance
+        let bestRwy = null;
+        let bestRwyDist = Infinity;
         if (this.rwyHitboxes && this.rwyHitboxes.length > 0) {
             for (let i = this.rwyHitboxes.length - 1; i >= 0; i--) {
                 let rh = this.rwyHitboxes[i];
                 if (mx >= rh.x0 - 4 && mx <= rh.x1 + 4 && my >= rh.y0 - 4 && my <= rh.y1 + 4) {
-                    this.closeStandContextModal();
-                    if (!rh.isActive) {
-                        this.requestRunwayChange(rh.endId);
+                    let cx = (rh.x0 + rh.x1) * 0.5;
+                    let cy = (rh.y0 + rh.y1) * 0.5;
+                    let d = Math.hypot(mx - cx, my - cy);
+                    if (d < bestRwyDist) {
+                        bestRwyDist = d;
+                        bestRwy = rh;
                     }
-                    return;
                 }
             }
         }
 
-        // 1b. Check Taxiway Badge Hitboxes (Interactive Taxi Route Builder)
+        let bestTwy = null;
+        let bestTwyDist = Infinity;
         if (this.twyHitboxes && this.twyHitboxes.length > 0) {
             for (let i = this.twyHitboxes.length - 1; i >= 0; i--) {
                 let th = this.twyHitboxes[i];
                 if (mx >= th.x0 - 4 && mx <= th.x1 + 4 && my >= th.y0 - 4 && my <= th.y1 + 4) {
-                    this.closeStandContextModal();
-                    this.requestTaxiViaChange({ toggle: th.ref });
-                    return;
+                    let cx = (th.x0 + th.x1) * 0.5;
+                    let cy = (th.y0 + th.y1) * 0.5;
+                    let d = Math.hypot(mx - cx, my - cy);
+                    if (d < bestTwyDist) {
+                        bestTwyDist = d;
+                        bestTwy = th;
+                    }
                 }
             }
+        }
+
+        if (bestTwy && (!bestRwy || bestTwyDist <= bestRwyDist || bestRwy.isActive)) {
+            this.closeStandContextModal();
+            this.requestTaxiViaChange({ toggle: bestTwy.ref });
+            return;
+        }
+        if (bestRwy) {
+            this.closeStandContextModal();
+            if (!bestRwy.isActive) {
+                this.requestRunwayChange(bestRwy.endId);
+            }
+            return;
         }
 
         // 2. Check Stand Tag Hitboxes
@@ -972,24 +1558,125 @@ class GSXGateFinderPanel extends TemplateElement {
         this.closeStandContextModal();
     }
 
+    syncSidebarToggleVisuals() {
+        let collapsed = Boolean(this.sidebarCollapsed);
+        this.classList.toggle("sidebar-collapsed", collapsed);
+        if (document.body) {
+            document.body.classList.toggle("sidebar-collapsed", collapsed);
+        }
+        let ws = this.querySelector("#WorkspaceArea");
+        if (ws) {
+            ws.classList.toggle("sidebar-collapsed", collapsed);
+        }
+        let poly = this.querySelector("#SplitterTogglePoly");
+        if (poly) {
+            poly.setAttribute("points", collapsed ? "3,2 11,8 3,14" : "11,2 3,8 11,14");
+        }
+        let btnHandle = this.querySelector("#BtnSplitterToggle");
+        if (btnHandle) {
+            btnHandle.title = collapsed ? "Show left info panel" : "Hide left panel (Full-Width Map)";
+        }
+        let mapAptTitleEl = this.querySelector("#MapCollapsedAptTitle");
+        if (mapAptTitleEl) {
+            mapAptTitleEl.classList.toggle("hidden", !collapsed);
+        }
+        let hdrToggle = document.getElementById("BtnToggleSidebar");
+        if (hdrToggle) {
+            hdrToggle.classList.toggle("active", collapsed);
+            let wantHdr = collapsed ? "Show Info" : "Full Map";
+            if (hdrToggle.textContent !== wantHdr) hdrToggle.textContent = wantHdr;
+        }
+        let splitter = this.querySelector("#SidebarSplitter");
+        if (splitter) {
+            splitter.title = collapsed ? "Click arrow to show left panel" : "Drag to resize left panel";
+        }
+    }
+
+    toggleSidebarCollapsed(forceVal) {
+        this.sidebarCollapsed = (typeof forceVal === "boolean") ? forceVal : !this.sidebarCollapsed;
+        this.syncSidebarToggleVisuals();
+        this.updateCanvasMetrics();
+        this.lastBaseKey = "";
+        this.drawChart();
+        requestAnimationFrame(() => {
+            this.updateCanvasMetrics();
+            this.lastBaseKey = "";
+            this.drawChart();
+        });
+    }
+
+    bindReliableBtn(el, handler) {
+        if (!el || el._gfReliableBound) return;
+        el._gfReliableBound = true;
+        let lastPointerDownTs = 0;
+        let pressHandled = false;
+        el.addEventListener("pointerdown", (e) => {
+            if (e.button === undefined || e.button === 0 || e.pointerType === "touch") {
+                lastPointerDownTs = Date.now();
+                pressHandled = true;
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                handler(e);
+            }
+        });
+        el.addEventListener("mousedown", (e) => {
+            if (e.button === 0) {
+                if (Date.now() - lastPointerDownTs < 120) {
+                    if (e) { e.preventDefault(); e.stopPropagation(); }
+                    return;
+                }
+                pressHandled = true;
+                if (e) { e.preventDefault(); e.stopPropagation(); }
+                handler(e);
+            }
+        });
+        el.addEventListener("click", (e) => {
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            if (pressHandled) {
+                pressHandled = false;
+                return;
+            }
+            handler(e);
+        });
+    }
+
     setupInteractions() {
         let workspace = this.querySelector("#WorkspaceArea");
         let leftSb = this.querySelector("#LeftSidebar");
         let rightPane = this.querySelector("#RightChartPane");
+        if (document.body && document.body.classList.contains("sidebar-collapsed")) {
+            this.sidebarCollapsed = true;
+        }
         if (workspace && leftSb && rightPane && !this.querySelector("#SidebarSplitter")) {
             let splitter = document.createElement("div");
             splitter.id = "SidebarSplitter";
             splitter.className = "sidebar-splitter";
             splitter.title = "Drag to resize left panel";
-            let grip = document.createElement("div");
-            grip.className = "sidebar-splitter-grip";
-            splitter.appendChild(grip);
+
+            let btnToggle = document.createElement("div");
+            btnToggle.id = "BtnSplitterToggle";
+            btnToggle.className = "sidebar-toggle-handle";
+            btnToggle.title = "Hide left panel (Full-Width Map)";
+            let isFenixSvg = Boolean(window.IS_FENIX_EFB_APP);
+            let svgW = isFenixSvg ? 18 : 13;
+            let svgH = isFenixSvg ? 20 : 15;
+            btnToggle.innerHTML =
+                '<svg width="' + svgW + '" height="' + svgH + '" viewBox="0 0 14 16" xmlns="http://www.w3.org/2000/svg">' +
+                '<polygon id="SplitterTogglePoly" points="11,2 3,8 11,14" />' +
+                '</svg>';
+            splitter.appendChild(btnToggle);
             workspace.insertBefore(splitter, rightPane);
+
+            this.bindReliableBtn(btnToggle, () => {
+                this.toggleSidebarCollapsed();
+            });
+            this.syncSidebarToggleVisuals();
 
             let isResizingSb = false;
             let startX = 0;
             let startW = 220;
             let onStart = (clientX, e) => {
+                if (this.sidebarCollapsed) return;
+                if (e && e.target && e.target.closest && e.target.closest("#BtnSplitterToggle")) return;
                 if (e) { e.preventDefault(); e.stopPropagation(); }
                 isResizingSb = true;
                 startX = clientX;
@@ -998,9 +1685,10 @@ class GSXGateFinderPanel extends TemplateElement {
             };
             let onMove = (clientX) => {
                 if (!isResizingSb) return;
+                this._userDraggedSidebar = true;
                 let wsW = workspace.getBoundingClientRect().width || 900;
                 let minW = window.IS_MSFS_EFB_APP ? 140 : 268;
-                let maxW = Math.max(minW + 80, Math.floor(wsW * 0.60));
+                let maxW = Math.max(minW + 80, Math.floor(wsW * 0.68));
                 let newW = Math.max(minW, Math.min(maxW, Math.round(startW + (clientX - startX))));
                 leftSb.style.setProperty("width", newW + "px", "important");
                 leftSb.style.setProperty("min-width", minW + "px", "important");
@@ -1066,12 +1754,17 @@ class GSXGateFinderPanel extends TemplateElement {
         let tabDep = this.querySelector("#TabDep");
         let tabArr = this.querySelector("#TabArr");
         if (tabDep) {
-            tabDep.addEventListener("click", () => {
-                if (this.currentData && (!this.currentData.departure || !this.currentData.departure.icao)) {
-                    return;
-                }
+            tabDep.addEventListener("click", (e) => {
                 if (this.isAirborneNow()) {
                     this.showAirborneDepartureLockedToast();
+                    return;
+                }
+                if (e && e.target && e.target.closest && e.target.closest('[data-action="change-departure"]')) {
+                    this.openChangeAirportModal("departure");
+                    return;
+                }
+                if (!this.currentData || !this.currentData.departure || !this.currentData.departure.icao) {
+                    this.openChangeAirportModal("departure");
                     return;
                 }
                 this.activePhase = "departure";
@@ -1085,11 +1778,11 @@ class GSXGateFinderPanel extends TemplateElement {
         if (tabArr) {
             tabArr.addEventListener("click", (e) => {
                 if (e && e.target && e.target.closest && e.target.closest('[data-action="change-arrival"]')) {
-                    this.openChangeArrivalModal();
+                    this.openChangeAirportModal("arrival");
                     return;
                 }
                 if (!this.currentData || !this.currentData.arrival || !this.currentData.arrival.icao) {
-                    this.openChangeArrivalModal();
+                    this.openChangeAirportModal("arrival");
                     return;
                 }
                 this.activePhase = "arrival";
@@ -1112,18 +1805,18 @@ class GSXGateFinderPanel extends TemplateElement {
         if (btnOrient && btnOrient.parentNode) {
             btnOrient.parentNode.removeChild(btnOrient);
         }
-        if (btnAPC) btnAPC.innerText = "Gate";
-        if (btnAGC) btnAGC.innerText = "Route";
-        if (btnFollow) {
-            btnFollow.innerText = "Follow + Hdg Up";
+        if (btnAPC && btnAPC.textContent !== "Gate") btnAPC.textContent = "Gate";
+        if (btnAGC && btnAGC.textContent !== "Route") btnAGC.textContent = "Route";
+        if (btnFollow && btnFollow.textContent !== "Follow + Hdg Up") {
+            btnFollow.textContent = "Follow + Hdg Up";
         }
 
-        if (btnZoomIn) btnZoomIn.addEventListener("click", () => { this.applyZoomFactor(0.75); });
-        if (btnZoomOut) btnZoomOut.addEventListener("click", () => { this.applyZoomFactor(1.33); });
-        if (btnAPC) btnAPC.addEventListener("click", () => { this.fitTerminalView(); });
-        if (btnAGC) btnAGC.addEventListener("click", () => { this.fitRouteView(); });
+        if (btnZoomIn) this.bindReliableBtn(btnZoomIn, () => { this.applyZoomFactor(0.75); });
+        if (btnZoomOut) this.bindReliableBtn(btnZoomOut, () => { this.applyZoomFactor(1.33); });
+        if (btnAPC) this.bindReliableBtn(btnAPC, () => { this.fitTerminalView(); });
+        if (btnAGC) this.bindReliableBtn(btnAGC, () => { this.fitRouteView(); });
         if (btnFollow) {
-            btnFollow.addEventListener("click", () => {
+            this.bindReliableBtn(btnFollow, () => {
                 if (this.isAirborneNow()) return;
                 let panLat = this.followPanLatOffset || 0.0;
                 let panLon = this.followPanLonOffset || 0.0;
@@ -1153,11 +1846,27 @@ class GSXGateFinderPanel extends TemplateElement {
             });
         }
         if (btnTheme) {
-            btnTheme.addEventListener("click", () => {
+            this.bindReliableBtn(btnTheme, () => {
                 this.themeMode = (this.themeMode === "night") ? "day" : "night";
                 this.updateToolbarButtons();
                 this.scheduleDraw();
             });
+        }
+
+        let scaleWrap = this.querySelector("#PanelUiScaleControls");
+        if (window.IS_MSFS_EFB_APP) {
+            if (scaleWrap) scaleWrap.classList.add("hidden");
+        } else {
+            let btnScaleDown = this.querySelector("#BtnUiScaleDown");
+            let btnScaleUp = this.querySelector("#BtnUiScaleUp");
+            let btnScaleReset = this.querySelector("#BtnUiScaleReset");
+            if (btnScaleDown) this.bindReliableBtn(btnScaleDown, () => { this.stepPanelUiScale(-1); });
+            if (btnScaleUp) this.bindReliableBtn(btnScaleUp, () => { this.stepPanelUiScale(1); });
+            if (btnScaleReset) this.bindReliableBtn(btnScaleReset, () => {
+                this._userDraggedSidebar = false;
+                this.applyPanelUiScale(1.0, true);
+            });
+            this.applyPanelUiScale(this.loadSavedPanelUiScale(), false);
         }
 
         let canvas = this.querySelector("#LidoCanvas");
@@ -1189,6 +1898,7 @@ class GSXGateFinderPanel extends TemplateElement {
                     this.resetCanvasTransform();
                 }
                 this.isDragging = true;
+                this._lastDragActivityTs = Date.now();
                 this.dragOriginX = clientX;
                 this.dragOriginY = clientY;
                 this.dragTotalDX = 0;
@@ -1220,6 +1930,7 @@ class GSXGateFinderPanel extends TemplateElement {
                     e.preventDefault();
                     e.stopPropagation();
                 }
+                this._lastDragActivityTs = Date.now();
                 this.dragTotalDX = clientX - this.dragOriginX;
                 this.dragTotalDY = clientY - this.dragOriginY;
                 if (Math.abs(this.dragTotalDX) > 4 || Math.abs(this.dragTotalDY) > 4) {
@@ -1441,6 +2152,8 @@ class GSXGateFinderPanel extends TemplateElement {
         let taxilanes = [];
         let twyLabels = [];
         let labelMap = {};
+        let badgeCandsMain = [];
+        let badgeCandsLane = [];
 
         (chart.taxiways || []).forEach(twy => {
             let pts = twy.points || [];
@@ -1452,39 +2165,60 @@ class GSXGateFinderPanel extends TemplateElement {
                 taxilanes.push(boxed);
             } else {
                 mainTaxiways.push(boxed);
-                let ref = (twy.ref || "").trim();
-                if (ref && ref.length <= 7) {
-                    let candIndices = mPts.length >= 8
-                        ? [Math.floor(mPts.length / 4), Math.floor(mPts.length / 2), Math.floor((3 * mPts.length) / 4)]
-                        : [Math.floor(mPts.length / 2)];
-                    for (let ci = 0; ci < candIndices.length; ci++) {
-                        let mid = mPts[candIndices[ci]];
-                        let prevList = labelMap[ref] || [];
-                        let tooCloseSame = false;
-                        for (let i = 0; i < prevList.length; i++) {
-                            if (Math.hypot(mid[0] - prevList[i][0], mid[1] - prevList[i][1]) < 240.0) {
-                                tooCloseSame = true;
+            }
+            let ref = (twy.ref || "").trim();
+            if (ref && ref.length <= 10) {
+                let candIndices = mPts.length >= 8
+                    ? [Math.floor(mPts.length / 4), Math.floor(mPts.length / 2), Math.floor((3 * mPts.length) / 4)]
+                    : [Math.floor(mPts.length / 2)];
+                let bucket = isLane ? badgeCandsLane : badgeCandsMain;
+                bucket.push({ ref: ref, mPts: mPts, candIndices: candIndices, isLane: isLane });
+            }
+        });
+
+        let tryPlaceBadges = (candsList, sameDistM, anyDistM, onlyIfMissing) => {
+            for (let k = 0; k < candsList.length; k++) {
+                let item = candsList[k];
+                let ref = item.ref;
+                let refKey = ref.toUpperCase();
+                if (onlyIfMissing && labelMap[refKey] && labelMap[refKey].length > 0) continue;
+                for (let ci = 0; ci < item.candIndices.length; ci++) {
+                    let mid = item.mPts[item.candIndices[ci]];
+                    let prevList = labelMap[refKey] || [];
+                    if (onlyIfMissing && prevList.length > 0) break;
+                    let tooCloseSame = false;
+                    for (let i = 0; i < prevList.length; i++) {
+                        if (Math.hypot(mid[0] - prevList[i][0], mid[1] - prevList[i][1]) < sameDistM) {
+                            tooCloseSame = true;
+                            break;
+                        }
+                    }
+                    if (!tooCloseSame) {
+                        let tooCloseAny = false;
+                        for (let i = 0; i < twyLabels.length; i++) {
+                            if (Math.hypot(mid[0] - twyLabels[i].xM, mid[1] - twyLabels[i].yM) < anyDistM) {
+                                tooCloseAny = true;
                                 break;
                             }
                         }
-                        if (!tooCloseSame) {
-                            let tooCloseAny = false;
-                            for (let i = 0; i < twyLabels.length; i++) {
-                                if (Math.hypot(mid[0] - twyLabels[i].xM, mid[1] - twyLabels[i].yM) < 40.0) {
-                                    tooCloseAny = true;
-                                    break;
-                                }
-                            }
-                            if (!tooCloseAny) {
-                                if (!labelMap[ref]) labelMap[ref] = [];
-                                labelMap[ref].push(mid);
-                                twyLabels.push({ ref: ref, xM: mid[0], yM: mid[1], halfW: Math.max(9, ref.length * 4 + 4) });
-                            }
+                        if (!tooCloseAny) {
+                            if (!labelMap[refKey]) labelMap[refKey] = [];
+                            labelMap[refKey].push(mid);
+                            twyLabels.push({ ref: ref, xM: mid[0], yM: mid[1], halfW: Math.max(9, ref.length * 4 + 4), isLane: item.isLane });
                         }
                     }
                 }
             }
-        });
+        };
+
+        // Pass 1: Standard taxiways, then named taxilanes (reduced spacing so connectors get badges)
+        tryPlaceBadges(badgeCandsMain, 115.0, 22.0, false);
+        tryPlaceBadges(badgeCandsLane, 115.0, 22.0, false);
+        // Pass 2: Guarantee short connectors / unique named taxiways & taxilanes get at least one clickable badge
+        tryPlaceBadges(badgeCandsMain, 55.0, 8.0, true);
+        tryPlaceBadges(badgeCandsLane, 55.0, 8.0, true);
+        tryPlaceBadges(badgeCandsMain, 0.0, 0.0, true);
+        tryPlaceBadges(badgeCandsLane, 0.0, 0.0, true);
 
         let terminals = [];
         (chart.terminals || []).forEach(term => {
@@ -1572,11 +2306,22 @@ class GSXGateFinderPanel extends TemplateElement {
             if (!sRef || st.lat == null || st.lon == null) return;
             let [sxM, syM] = toM(st.lat, st.lon);
             let sClean = sRef.replace(/\s+/g, "").toUpperCase();
-            let sDisp = sRef.replace(/^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*/i, "").replace(/\s+/g, "").toUpperCase() || sRef;
+            let msfsS = String(st.msfs_stand || "").trim().toUpperCase();
+            let aliasS = String(st.gsx_alias || st.gate_alias || "").trim();
+            let baseDisp = msfsS || sRef.replace(/^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*/i, "").replace(/\s+/g, "").toUpperCase() || sRef;
+            let sDisp = baseDisp;
+            if (aliasS) {
+                let shortAl = aliasS.replace(/^GATE\s+/i, "").trim();
+                if (shortAl && shortAl.toUpperCase() !== baseDisp.toUpperCase()) {
+                    sDisp = baseDisp + " (" + shortAl + ")";
+                }
+            }
+            let displayLabel = String(st.display_label || (aliasS ? (baseDisp + " (" + aliasS + ")") : baseDisp));
             standsAll.push({
                 ref: sRef,
                 clean: sClean,
                 disp: sDisp,
+                displayLabel: displayLabel,
                 xM: sxM,
                 yM: syM,
                 heading: (st.heading != null && !isNaN(parseFloat(st.heading))) ? parseFloat(st.heading) : 0.0,
@@ -1683,10 +2428,10 @@ class GSXGateFinderPanel extends TemplateElement {
                 "box-shadow:0 4px 14px rgba(0,0,0,0.65);text-align:center;white-space:nowrap;display:none;";
             wrap.appendChild(tip);
         }
-        let key = hit.ref + "|" + (hit.airlines || []).join(",") + "|" + hit.terminal + "|" + (hit.isAssigned ? "1" : "0");
+        let key = (hit.displayLabel || hit.ref) + "|" + (hit.airlines || []).join(",") + "|" + hit.terminal + "|" + (hit.isAssigned ? "1" : "0");
         if (this._hoveredStandKey !== key) {
             this._hoveredStandKey = key;
-            let hdrParts = ["STAND " + hit.ref];
+            let hdrParts = ["STAND " + (hit.displayLabel || hit.ref)];
             if (hit.isAssigned) hdrParts.push("ASSIGNED GATE");
             if (hit.terminal) hdrParts.push(String(hit.terminal).toUpperCase());
             if (!hit.isAssigned) {
@@ -1770,29 +2515,140 @@ class GSXGateFinderPanel extends TemplateElement {
             this.followAircraft = false;
         }
 
-        let baseBtnCss = "display:inline-flex;align-items:center;justify-content:center;height:34px;padding:0 13px;border-radius:8px;font-size:12.5px;font-weight:700;cursor:pointer;white-space:nowrap;margin-left:6px;color:#ffffff;";
-        if (btnZoomIn) btnZoomIn.style.cssText = baseBtnCss + "margin-left:0;background-color:#2B303B;";
-        if (btnZoomOut) btnZoomOut.style.cssText = baseBtnCss + "background-color:#2B303B;";
-        if (btnAPC) btnAPC.style.cssText = baseBtnCss + "background-color:" + ((!this.followAircraft && this.viewMode === "terminal") ? cam.s2 : "#2B303B") + ";";
-        if (btnAGC) btnAGC.style.cssText = baseBtnCss + "background-color:" + ((!this.followAircraft && this.viewMode === "route") ? cam.s2 : "#2B303B") + ";";
+        let tbSig = [
+            airborne ? 1 : 0,
+            this.followAircraft ? 1 : 0,
+            this.viewMode || "route",
+            this.themeMode || "night",
+            cam.s2 || "",
+            cam.s3 || ""
+        ].join("|");
+        if (this._lastToolbarStateSig === tbSig) {
+            return;
+        }
+        this._lastToolbarStateSig = tbSig;
+
+        let applyBg = (el, bgCol, fgCol, opVal, curVal) => {
+            if (!el) return;
+            el.style.backgroundColor = bgCol;
+            el.style.color = fgCol || "#ffffff";
+            el.style.opacity = opVal || "1";
+            el.style.cursor = curVal || "pointer";
+        };
+
+        applyBg(btnZoomIn, "#2B303B");
+        applyBg(btnZoomOut, "#2B303B");
+        applyBg(btnAPC, (!this.followAircraft && this.viewMode === "terminal") ? cam.s2 : "#2B303B");
+        applyBg(btnAGC, (!this.followAircraft && this.viewMode === "route") ? cam.s2 : "#2B303B");
 
         if (btnFollow) {
-            btnFollow.innerText = "Follow + Hdg Up";
+            if (btnFollow.textContent !== "Follow + Hdg Up") {
+                btnFollow.textContent = "Follow + Hdg Up";
+            }
             if (airborne) {
-                btnFollow.style.cssText = baseBtnCss + "background-color:#2B303B;color:#64748B;opacity:0.5;cursor:not-allowed;";
+                applyBg(btnFollow, "#2B303B", "#64748B", "0.5", "not-allowed");
             } else {
-                btnFollow.style.cssText = baseBtnCss + "background-color:" + (this.followAircraft ? cam.s2 : "#2B303B") + ";";
+                applyBg(btnFollow, this.followAircraft ? cam.s2 : "#2B303B", "#ffffff", "1", "pointer");
             }
         }
         if (btnTheme) {
-            btnTheme.innerText = (this.themeMode === "day") ? "Map Night" : "Map Day";
-            btnTheme.style.cssText = baseBtnCss + "background-color:" + ((this.themeMode === "day") ? cam.s3 : "#2B303B") + ";";
+            let wantThemeTxt = (this.themeMode === "day") ? "Map Night" : "Map Day";
+            if (btnTheme.textContent !== wantThemeTxt) {
+                btnTheme.textContent = wantThemeTxt;
+            }
+            applyBg(btnTheme, (this.themeMode === "day") ? cam.s3 : "#2B303B");
         }
     }
 
-    fetchCurrentData() {
-        if (this.isDragging || this._fetchInFlight) return;
+    ingestFlightData(data, forceRender) {
+        if (!data || typeof data !== "object") return false;
+        let statusBox = this.querySelector("#StatusMessage");
+        let efbContainer = this.querySelector("#EFBContainer");
+        if (Object.keys(data).length > 0 && (data.departure || data.arrival)) {
+            let wasHidden = efbContainer && efbContainer.classList.contains("hidden");
+            if (statusBox) statusBox.classList.add("hidden");
+            if (efbContainer) efbContainer.classList.remove("hidden");
+
+            ["departure", "arrival"].forEach(ph => {
+                let apt = data[ph];
+                if (apt && apt.icao) {
+                    if (apt.chart_data) {
+                        let newRev = Number(apt.chart_data._stand_rev || 0);
+                        let prevRev = Number((this.chartStandRevs && this.chartStandRevs[apt.icao]) || 0);
+                        this.rawCharts[apt.icao] = apt.chart_data;
+                        this.fastCharts[apt.icao] = this.compileFastChart(apt.chart_data);
+                        if (!this.chartStandRevs) this.chartStandRevs = {};
+                        this.chartStandRevs[apt.icao] = newRev;
+                        if (newRev !== prevRev) {
+                            this.lastBaseKey = "";
+                            this.lastChartSig = "";
+                        }
+                    } else if (this.rawCharts[apt.icao]) {
+                        apt.chart_data = this.rawCharts[apt.icao];
+                    }
+                }
+            });
+
+            let hasPendingVia = Boolean(this._taxiViaInFlight || (this._taxiViaQueue && this._taxiViaQueue.length > 0));
+            if (hasPendingVia) {
+                ["departure", "arrival"].forEach(ph => {
+                    let aptIn = data[ph];
+                    if (aptIn && this._clientTaxiViaIcao[ph] === String(aptIn.icao || "").trim().toUpperCase()) {
+                        let cList = this._clientTaxiVia[ph];
+                        if (Array.isArray(cList)) {
+                            aptIn.custom_taxi_mode = true;
+                            aptIn.atc_taxi_via = cList.slice();
+                        } else if (cList === null && this.currentData && this.currentData[ph] && !this.currentData[ph].custom_taxi_mode) {
+                            aptIn.custom_taxi_mode = false;
+                            aptIn.atc_taxi_via = null;
+                        }
+                    }
+                });
+            } else {
+                if (data.departure) this.syncClientTaxiViaFromApt("departure", data.departure);
+                if (data.arrival) this.syncClientTaxiViaFromApt("arrival", data.arrival);
+            }
+
+            this.currentData = data;
+            if (wasHidden || forceRender) {
+                this.initialFitDone = false;
+                this.lastSidebarSig = "";
+                this.lastChartSig = "";
+                this.lastBaseKey = "";
+                requestAnimationFrame(() => {
+                    try {
+                        this.updateCanvasMetrics();
+                        this.renderData(data, true);
+                    } catch (e) {}
+                });
+            } else {
+                try {
+                    this.renderData(data, false);
+                } catch (e) {}
+            }
+            return true;
+        }
+        return false;
+    }
+
+    fetchCurrentData(forceNow) {
+        let now = Date.now();
+        if (forceNow) {
+            this.isDragging = false;
+            this._fetchInFlight = false;
+        } else {
+            if (this.isDragging && this._lastDragActivityTs && (now - this._lastDragActivityTs) > 4000) {
+                this.isDragging = false;
+            }
+            if (this._fetchInFlight && this._fetchStartedAt && (now - this._fetchStartedAt) > 4500) {
+                this._fetchInFlight = false;
+            }
+            if (this.isDragging || this._fetchInFlight) return;
+        }
         this._fetchInFlight = true;
+        this._fetchStartedAt = now;
+        this._fetchReqSeq = (this._fetchReqSeq || 0) + 1;
+        let mySeq = this._fetchReqSeq;
 
         let haveDep = "";
         let haveArr = "";
@@ -1802,44 +2658,48 @@ class GSXGateFinderPanel extends TemplateElement {
             if (dIcao && this.fastCharts[dIcao]) haveDep = dIcao;
             if (aIcao && this.fastCharts[aIcao]) haveArr = aIcao;
         }
-        let url = this.getApiBase() + "/api/current?have_dep=" + encodeURIComponent(haveDep) + "&have_arr=" + encodeURIComponent(haveArr);
+        let cachedCharts = Object.keys(this.fastCharts || {}).filter(k => k && this.fastCharts[k]).map(k => {
+            let rv = Number((this.chartStandRevs && this.chartStandRevs[k]) || 0);
+            return k + ":" + rv;
+        });
+        let url = this.getApiBase()
+            + "/api/current?have_dep=" + encodeURIComponent(haveDep)
+            + "&have_arr=" + encodeURIComponent(haveArr)
+            + (cachedCharts.length ? ("&have_charts=" + encodeURIComponent(cachedCharts.join(","))) : "")
+            + "&t=" + now;
 
-        fetch(url)
-            .then(response => response.json())
+        let fetchOpts = { cache: "no-store" };
+        let abortTimer = null;
+        let ctrl = null;
+        try {
+            if (typeof AbortController !== "undefined") {
+                ctrl = new AbortController();
+                fetchOpts.signal = ctrl.signal;
+                abortTimer = setTimeout(() => {
+                    try { ctrl.abort(); } catch (e) {}
+                }, 4200);
+            }
+        } catch (e) {}
+
+        fetch(url, fetchOpts)
+            .then(response => {
+                if (!response || !response.ok) {
+                    throw new Error("HTTP " + (response ? response.status : "ERR"));
+                }
+                return response.json();
+            })
             .then(data => {
-                this._fetchInFlight = false;
+                if (abortTimer) clearTimeout(abortTimer);
+                if (mySeq === this._fetchReqSeq) {
+                    this._fetchInFlight = false;
+                }
                 this._backendDisconnected = false;
-                if (this.isDragging) return;
+                if (this.isDragging && !forceNow) return;
                 let statusBox = this.querySelector("#StatusMessage");
                 let efbContainer = this.querySelector("#EFBContainer");
 
                 if (data && Object.keys(data).length > 0 && (data.departure || data.arrival)) {
-                    let wasHidden = efbContainer && efbContainer.classList.contains("hidden");
-                    if (statusBox) statusBox.classList.add("hidden");
-                    if (efbContainer) efbContainer.classList.remove("hidden");
-
-                    ["departure", "arrival"].forEach(ph => {
-                        let apt = data[ph];
-                        if (apt && apt.icao) {
-                            if (apt.chart_data) {
-                                this.rawCharts[apt.icao] = apt.chart_data;
-                                this.fastCharts[apt.icao] = this.compileFastChart(apt.chart_data);
-                            } else if (this.rawCharts[apt.icao]) {
-                                apt.chart_data = this.rawCharts[apt.icao];
-                            }
-                        }
-                    });
-
-                    this.currentData = data;
-                    if (wasHidden) {
-                        this.initialFitDone = false;
-                        requestAnimationFrame(() => {
-                            this.updateCanvasMetrics();
-                            this.renderData(data, true);
-                        });
-                    } else {
-                        this.renderData(data, false);
-                    }
+                    this.ingestFlightData(data, Boolean(forceNow));
                 } else {
                     if (efbContainer) efbContainer.classList.add("hidden");
                     if (statusBox) {
@@ -1850,21 +2710,30 @@ class GSXGateFinderPanel extends TemplateElement {
                             title.innerText = "Awaiting Flight Data";
                             title.style.color = "#0284c7";
                         }
-                        if (text) text.innerHTML = "Import a flight from SimBrief or set an arrival airport directly.";
+                        if (text) text.innerHTML = "Import a flight from SimBrief or set a departure / arrival airport directly.";
                         let btnSetArr = statusBox.querySelector("#BtnStatusSetArrival");
                         if (!btnSetArr) {
                             let existingImport = statusBox.querySelector("#BtnStatusImport");
                             let btnCss = "display:inline-block;color:#ffffff;font-weight:700;font-size:13px;padding:9px 20px;border-radius:8px;cursor:pointer;user-select:none;";
+                            let btnSetDep = document.createElement("span");
+                            btnSetDep.id = "BtnStatusSetDeparture";
+                            btnSetDep.style.cssText = btnCss + "background:#2B303B;margin-left:8px;";
+                            btnSetDep.innerText = "Set Departure";
+                            btnSetDep.addEventListener("click", (e) => {
+                                e.stopPropagation();
+                                this.openChangeAirportModal("departure");
+                            });
                             btnSetArr = document.createElement("span");
                             btnSetArr.id = "BtnStatusSetArrival";
                             btnSetArr.style.cssText = btnCss + "background:#2B303B;margin-left:8px;";
                             btnSetArr.innerText = "Set Arrival";
                             btnSetArr.addEventListener("click", (e) => {
                                 e.stopPropagation();
-                                this.openChangeArrivalModal();
+                                this.openChangeAirportModal("arrival");
                             });
                             if (existingImport && existingImport.parentNode) {
                                 existingImport.parentNode.id = "StatusActionRow";
+                                existingImport.parentNode.appendChild(btnSetDep);
                                 existingImport.parentNode.appendChild(btnSetArr);
                             } else {
                                 let actRow = document.createElement("div");
@@ -1892,6 +2761,7 @@ class GSXGateFinderPanel extends TemplateElement {
                                         });
                                 });
                                 actRow.appendChild(btnImp);
+                                actRow.appendChild(btnSetDep);
                                 actRow.appendChild(btnSetArr);
                                 statusBox.appendChild(actRow);
                             }
@@ -1908,9 +2778,12 @@ class GSXGateFinderPanel extends TemplateElement {
                 }
             })
             .catch(err => {
-                this._fetchInFlight = false;
+                if (abortTimer) clearTimeout(abortTimer);
+                if (mySeq === this._fetchReqSeq) {
+                    this._fetchInFlight = false;
+                }
                 this._backendDisconnected = true;
-                if (this.isDragging) return;
+                if (this.isDragging && !forceNow) return;
                 if (this.currentData && (this.currentData.departure || this.currentData.arrival)) {
                     return;
                 }
@@ -1940,6 +2813,22 @@ class GSXGateFinderPanel extends TemplateElement {
         let justTouchedDown = Boolean(this._wasAirborne && !isAirborne && uAc.connected && uAc.on_ground === true);
         this._wasAirborne = isAirborne;
         let cam = this.getCamaieu(data);
+
+        // Detect new flight / turnaround (OFP ID, route, or callsign changed) and cleanly reset phase/cache locks
+        let curFlightSig = String(data.ofp_id || "") + "|" + String((data.departure && data.departure.icao) || "") + "|" + String((data.arrival && data.arrival.icao) || "") + "|" + String(data.callsign || "");
+        if (curFlightSig && this._lastFlightSig && curFlightSig !== this._lastFlightSig) {
+            this.manualPhaseOverride = false;
+            this.initialFitDone = false;
+            this.lastSidebarSig = "";
+            this.lastChartSig = "";
+            this.lastBaseKey = "";
+            if (!isAirborne && data.recommended_phase) {
+                this.activePhase = data.recommended_phase;
+            }
+        }
+        if (curFlightSig) {
+            this._lastFlightSig = curFlightSig;
+        }
 
         if (isAirborne) {
             this.manualPhaseOverride = false;
@@ -1977,6 +2866,8 @@ class GSXGateFinderPanel extends TemplateElement {
         // 1. Top Header Strip (Wide Logo Outside Pill + Airline / Callsign / Reg / Aircraft Pills)
         let isEfbMode = Boolean(window.IS_MSFS_EFB_APP);
         let isFenixMode = Boolean(window.IS_FENIX_EFB_APP);
+        let uiS = isEfbMode ? 1.0 : this.getUiScale();
+        let scPx = (v) => (Math.round(v * uiS * 10) / 10) + "px";
         let rawAl = this.sanitizeText(data.airline || "AIRLINE");
         let alCodeHdr = rawAl.indexOf("-") !== -1 ? rawAl.split("-")[0].trim().toUpperCase() : rawAl.slice(0, 3).trim().toUpperCase();
         let logoWide = this.querySelector("#al_logo_wide");
@@ -1985,7 +2876,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 ? "width:100px;height:44px;border-radius:7px;object-fit:contain;background-color:#ffffff;flex-shrink:0;display:block;margin-right:16px;"
                 : (isEfbMode
                     ? "width:68px;height:30px;border-radius:6px;object-fit:contain;background-color:#ffffff;flex-shrink:0;display:block;margin-right:12px;"
-                    : "width:92px;height:40px;border-radius:7px;object-fit:contain;background-color:#ffffff;flex-shrink:0;display:block;margin-right:10px;");
+                    : ("width:" + scPx(92) + ";height:" + scPx(40) + ";border-radius:7px;object-fit:contain;background-color:#ffffff;flex-shrink:0;display:block;margin-right:" + scPx(10) + ";"));
             if (alCodeHdr && alCodeHdr !== "AIR") {
                 let wantSrc = this.getApiBase() + "/api/airline_logo?code=" + encodeURIComponent(alCodeHdr) + "&size=40&width=90&radius=7&v=6";
                 if (logoWide.getAttribute("data-code") !== alCodeHdr) {
@@ -2002,7 +2893,7 @@ class GSXGateFinderPanel extends TemplateElement {
         let hdrGapPx = isFenixMode ? "18px" : "14px";
         let hdrPillCss = isEfbMode
             ? ("display:inline-flex;align-items:center;padding:0;background:transparent !important;font-weight:800;font-size:" + hdrFontPx + ";white-space:nowrap;margin-right:" + hdrGapPx + ";cursor:default;")
-            : "display:inline-flex;align-items:center;justify-content:center;min-height:44px;height:44px;padding:0 20px;border-radius:8px;font-weight:700;font-size:14.5px;color:#ffffff;white-space:nowrap;margin-right:10px;cursor:default;box-sizing:border-box;";
+            : ("display:inline-flex;align-items:center;justify-content:center;min-height:" + scPx(44) + ";height:" + scPx(44) + ";padding:0 " + scPx(20) + ";border-radius:8px;font-weight:700;font-size:" + scPx(14.5) + ";color:#ffffff;white-space:nowrap;margin-right:" + scPx(10) + ";cursor:default;box-sizing:border-box;");
         let hdrSepCss = isEfbMode
             ? ("border-left:" + (isFenixMode ? "2px" : "1.5px") + " solid rgba(148,163,184,0.40);padding-left:" + hdrGapPx + ";")
             : "";
@@ -2056,11 +2947,13 @@ class GSXGateFinderPanel extends TemplateElement {
         let tabArr = this.querySelector("#TabArr");
 
         let depIcao = String(dep.icao || "----").toUpperCase();
-        let depStand = dep.gate ? ("STAND " + dep.gate) : "NO STAND";
+        let depDisp = dep.gate_display || dep.gate;
+        let depStand = depDisp ? ("STAND " + depDisp) : "NO STAND";
         let depRwy = dep.selected_runway ? ("RWY " + dep.selected_runway) : "RWY --";
 
         let arrIcao = String(arr.icao || "----").toUpperCase();
-        let arrStand = arr.gate ? ("STAND " + arr.gate) : "NO STAND";
+        let arrDisp = arr.gate_display || arr.gate;
+        let arrStand = arrDisp ? ("STAND " + arrDisp) : "NO STAND";
         let arrRwy = arr.selected_runway ? ("RWY " + arr.selected_runway) : "RWY --";
 
         let miniPillFontPx = isFenixMode ? "24px" : "17px";
@@ -2069,10 +2962,10 @@ class GSXGateFinderPanel extends TemplateElement {
         let phaseSepMargin = isFenixMode ? "0 12px" : "0 9px";
         let miniPillStyle = isEfbMode
             ? ("display:inline-flex;align-items:center;background:transparent !important;padding:0;font-weight:800;font-size:" + miniPillFontPx + ";white-space:nowrap;margin:0;")
-            : "display:inline-flex;align-items:center;justify-content:center;min-height:38px;min-width:64px;height:38px;padding:0 18px;border-radius:8px;font-weight:700;font-size:14px;color:#ffffff;white-space:nowrap;margin-right:8px;";
+            : ("display:inline-flex;align-items:center;justify-content:center;min-height:" + scPx(38) + ";min-width:" + scPx(64) + ";height:" + scPx(38) + ";padding:0 " + scPx(18) + ";border-radius:8px;font-weight:700;font-size:" + scPx(14) + ";color:#ffffff;white-space:nowrap;margin-right:" + scPx(8) + ";");
         let phaseTitleStyle = isEfbMode
             ? ("font-weight:800;font-size:" + phaseTitleFontPx + ";color:#CBD5E1;margin-right:" + phaseTitleMrPx + ";letter-spacing:0.6px;")
-            : "font-weight:700;font-size:15px;color:#ffffff;margin-right:14px;letter-spacing:0.5px;";
+            : ("font-weight:700;font-size:" + scPx(15) + ";color:#ffffff;margin-right:" + scPx(14) + ";letter-spacing:0.5px;");
         let phaseSepHtml = '<span class="phase-sep" style="color:#64748B;font-weight:700;font-size:' + phaseTitleFontPx + ';margin:' + phaseSepMargin + ';user-select:none;">|</span>';
 
         if (tabDep) {
@@ -2092,13 +2985,15 @@ class GSXGateFinderPanel extends TemplateElement {
             }
             tabDep.style.opacity = isAirborne ? "0.45" : (isEfbMode && !isDepAct ? "0.62" : "1.0");
             tabDep.style.marginRight = isEfbMode ? "0px" : "8px";
-            let depKey = depIcao + "|" + depStand + "|" + depRwy + "|" + cam.s1 + "|" + cam.s2 + "|" + cam.s3 + "|" + isEfbMode + "|" + isFenixMode + "|v4";
+            let depKey = depIcao + "|" + depStand + "|" + depRwy + "|" + cam.s1 + "|" + cam.s2 + "|" + cam.s3 + "|" + isEfbMode + "|" + isFenixMode + "|" + isAirborne + "|" + uiS + "|v6";
             if (tabDep.getAttribute("data-key") !== depKey) {
                 tabDep.setAttribute("data-key", depKey);
+                let depCur = isAirborne ? "default" : "pointer";
+                let depTipAttr = isAirborne ? "" : ' title="Click to enter or change departure airport ICAO"';
                 if (isEfbMode) {
                     tabDep.innerHTML =
                         '<span class="efb-phase-title" style="' + phaseTitleStyle + '">DEPARTURE</span>' +
-                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(cam.s1, 0.48) + ';">' + depIcao + '</span>' +
+                        '<span class="efb-phase-val" data-action="change-departure"' + depTipAttr + ' style="' + miniPillStyle + 'cursor:' + depCur + ';color:' + this.brightenForText(cam.s1, 0.48) + ';">' + depIcao + '</span>' +
                         phaseSepHtml +
                         '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(cam.s2, 0.46) + ';">' + depStand + '</span>' +
                         phaseSepHtml +
@@ -2106,7 +3001,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 } else {
                     tabDep.innerHTML =
                         '<span class="phase-title" style="' + phaseTitleStyle + '">DEPARTURE</span>' +
-                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'background:' + cam.s1 + ';">' + depIcao + '</span>' +
+                        '<span class="phase-mini-pill" data-action="change-departure"' + depTipAttr + ' style="' + miniPillStyle + 'cursor:' + depCur + ';background:' + cam.s1 + ';">' + depIcao + '</span>' +
                         '<span class="phase-mini-pill" style="' + miniPillStyle + 'background:' + cam.s2 + ';">' + depStand + '</span>' +
                         '<span class="phase-mini-pill" style="' + miniPillStyle + 'margin-right:0;background:' + cam.s3 + ';">' + depRwy + '</span>';
                 }
@@ -2131,7 +3026,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 tabArr.style.justifyContent = "center";
                 tabArr.style.opacity = isArrAct ? "1.0" : "0.62";
             }
-            let arrKey = arrIcao + "|" + arrStand + "|" + arrRwy + "|" + cam.s4 + "|" + s5 + "|" + s6 + "|" + isEfbMode + "|" + isFenixMode + "|v5";
+            let arrKey = arrIcao + "|" + arrStand + "|" + arrRwy + "|" + cam.s4 + "|" + s5 + "|" + s6 + "|" + isEfbMode + "|" + isFenixMode + "|" + uiS + "|v6";
             if (tabArr.getAttribute("data-key") !== arrKey) {
                 tabArr.setAttribute("data-key", arrKey);
                 if (isEfbMode) {
@@ -2169,15 +3064,59 @@ class GSXGateFinderPanel extends TemplateElement {
             if (scVal.innerText !== scTxt) {
                 scVal.innerText = scTxt;
             }
+            let scBarS = Math.min(1.65, uiS);
+            let scBarPx = (v) => (Math.round(v * scBarS * 10) / 10) + "px";
             scVal.style.cssText = isEfbMode
-                ? "display:inline-flex;align-items:center;padding:0 6px;background:transparent !important;color:#CBD5E1;font-size:12.5px;font-weight:800;white-space:nowrap;"
-                : "display:inline-flex;align-items:center;height:34px;padding:0 14px;border-radius:8px;background-color:#2B303B;color:#FFFFFF;font-size:12.5px;font-weight:700;white-space:nowrap;";
+                ? "display:inline-flex;align-items:center;padding:0 6px;background:transparent !important;color:#CBD5E1;font-size:12.5px;font-weight:800;white-space:nowrap;flex-shrink:0;"
+                : ("display:inline-flex;align-items:center;height:" + scBarPx(34) + ";padding:0 " + scBarPx(14) + ";border-radius:8px;background-color:#2B303B;color:#FFFFFF;font-size:" + scBarPx(12.5) + ";font-weight:700;white-space:nowrap;flex-shrink:0;");
         }
 
+        // 3b. Collapsed Airport Title in Map Top Bar (shown automatically when left sidebar is collapsed)
+        let topLeftWrap = this.querySelector(".chart-top-left") || (scVal ? scVal.parentNode : null);
+        if (topLeftWrap) {
+            let mapAptTitleEl = this.querySelector("#MapCollapsedAptTitle");
+            if (!mapAptTitleEl) {
+                mapAptTitleEl = document.createElement("span");
+                mapAptTitleEl.id = "MapCollapsedAptTitle";
+                mapAptTitleEl.className = "map-collapsed-apt-title" + (this.sidebarCollapsed ? "" : " hidden");
+                this.bindReliableBtn(mapAptTitleEl, () => {
+                    if (this.activePhase === "departure") {
+                        if (this.isAirborneNow()) {
+                            this.showAirborneDepartureLockedToast();
+                            return;
+                        }
+                        this.openChangeAirportModal("departure");
+                    } else {
+                        this.openChangeAirportModal("arrival");
+                    }
+                });
+                topLeftWrap.appendChild(mapAptTitleEl);
+            } else {
+                mapAptTitleEl.classList.toggle("hidden", !this.sidebarCollapsed);
+            }
+            let cIcao = String(aptData.icao || "").trim().toUpperCase();
+            let cName = this.sanitizeText(String(aptData.name || ""));
+            if (cName && cName.trim().toUpperCase() === cIcao) cName = "";
+            let cFullTitle = cName ? (cIcao + " - " + cName) : cIcao;
+            if (mapAptTitleEl.textContent !== cFullTitle) {
+                mapAptTitleEl.textContent = cFullTitle;
+            }
+            let canEditTitle = (this.activePhase === "arrival") || !isAirborne;
+            mapAptTitleEl.style.cursor = canEditTitle ? "pointer" : "default";
+            mapAptTitleEl.title = !canEditTitle
+                ? cFullTitle
+                : (this.activePhase === "arrival"
+                    ? "Click to enter or change arrival airport or divert to alternate"
+                    : "Click to enter or change departure airport ICAO");
+        }
+
+        let gsxProfSt = aptData.gsx_profile_status || {};
         let sig = JSON.stringify([
-            this.activePhase, aptData.icao, aptData.gate, aptData.gate_source, aptData.atc_runway_source,
+            this.activePhase, aptData.icao, aptData.name, aptData.gate, aptData.gate_display, aptData.msfs_stand, aptData.gsx_alias, aptData.gate_source, aptData.atc_runway_source,
             aptData.selected_runway, aptData.atc_runway, aptData.bypassed_summary,
-            cam.s1, cam.s2, cam.s3, cam.s4
+            gsxProfSt.status_code || "", Boolean(gsxProfSt.has_backup), Boolean(gsxProfSt.has_gatefinder_profile), Boolean(gsxProfSt.is_handcrafted),
+            this._gsxProfileBusyIcao || "",
+            cam.s1, cam.s2, cam.s3, cam.s4, uiS
         ]);
 
         if (sig !== this.lastSidebarSig) {
@@ -2204,16 +3143,18 @@ class GSXGateFinderPanel extends TemplateElement {
             if (!resumeBtn) {
                 resumeBtn = document.createElement("span");
                 resumeBtn.id = "BtnResumeStandby";
-                resumeBtn.style.cssText = "background:" + cam.s1 + ";color:#ffffff;font-size:10px;font-weight:700;padding:4px 10px;border-radius:6px;cursor:pointer;margin-left:8px;";
                 resumeBtn.innerText = "Resume In-Flight Standby";
-                resumeBtn.addEventListener("click", () => {
+                this.bindReliableBtn(resumeBtn, () => {
                     this.inflightPreviewOverride = false;
                     this.lastChartSig = "";
                     if (this.currentData) this.renderData(this.currentData, true);
                 });
                 chartTopBar.appendChild(resumeBtn);
             }
-            resumeBtn.style.display = "inline-block";
+            resumeBtn.style.cssText =
+                "background:" + cam.s1 + ";color:#ffffff;font-size:" + (isFenixMode ? "18.5px" : "12.5px") +
+                ";font-weight:800;padding:" + (isFenixMode ? "9px 18px" : "6px 14px") +
+                ";border-radius:" + (isFenixMode ? "8px" : "6px") + ";cursor:pointer;margin-left:10px;display:inline-block;user-select:none;";
         } else if (resumeBtn) {
             resumeBtn.style.display = "none";
         }
@@ -2228,23 +3169,36 @@ class GSXGateFinderPanel extends TemplateElement {
                 chartWrap.appendChild(standbyOverlay);
             }
             if (standbyOverlay) {
-                standbyOverlay.style.cssText = "position:absolute;top:0;left:0;right:0;bottom:0;width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:#1B1E24;z-index:45;padding:20px;";
+                standbyOverlay.style.cssText = "position:absolute;top:0;left:0;right:0;bottom:0;width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:#1B1E24;z-index:45;padding:24px;";
                 let arrIcaoS = (arr && arr.icao) || "DEST";
-                let arrGateS = (arr && arr.gate) || "N/A";
+                let arrGateS = (arr && (arr.gate_display || arr.gate)) || "N/A";
                 let arrRwyS = (arr && arr.selected_runway) || "AUTO";
-                let ovKey = arrIcaoS + ":" + arrGateS + ":" + arrRwyS + ":" + cam.s1;
+                let ovS = isFenixMode ? 1.0 : Math.min(1.6, uiS);
+                let ovPx = (v) => (Math.round(v * ovS * 10) / 10) + "px";
+                let ovKey = arrIcaoS + ":" + arrGateS + ":" + arrRwyS + ":" + cam.s1 + ":" + (isFenixMode ? "fnx" : ("std_" + ovS));
                 if (standbyOverlay.getAttribute("data-key") !== ovKey) {
                     standbyOverlay.setAttribute("data-key", ovKey);
+                    let cardMaxW = isFenixMode ? "820px" : ovPx(560);
+                    let cardPad = isFenixMode ? "46px 54px" : (ovPx(30) + " " + ovPx(36));
+                    let cardRad = isFenixMode ? "16px" : "12px";
+                    let hdrFs = isFenixMode ? "22px" : ovPx(14.5);
+                    let titleFs = isFenixMode ? "34px" : ovPx(22);
+                    let subFs = isFenixMode ? "23px" : ovPx(15.5);
+                    let btnFs = isFenixMode ? "22px" : ovPx(15);
+                    let btnPad = isFenixMode ? "15px 34px" : (ovPx(10) + " " + ovPx(24));
+                    let btnRad = isFenixMode ? "10px" : "8px";
+                    let mbSm = isFenixMode ? "18px" : ovPx(12);
+                    let mbLg = isFenixMode ? "30px" : ovPx(22);
                     standbyOverlay.innerHTML =
-                        '<div style="background:#2B303B;border-radius:10px;padding:22px 26px;max-width:420px;text-align:center;">' +
-                        '<div style="color:' + (cam.accent || "#38bdf8") + ';font-size:11px;font-weight:700;letter-spacing:0.6px;margin-bottom:8px;">IN-FLIGHT LOW-POWER STANDBY  |  WHEELS OFF</div>' +
-                        '<div style="color:#ffffff;font-size:15px;font-weight:700;margin-bottom:8px;">Lido Ground Chart Paused During Flight</div>' +
-                        '<div style="color:#cbd5e1;font-size:12px;line-height:1.45;margin-bottom:16px;">Chart rendering is automatically suspended while airborne.<br/>Auto-resumes at Touchdown (Wheels-On) at <strong>' + arrIcaoS + '</strong> (Stand ' + arrGateS + ' | RWY ' + arrRwyS + ').</div>' +
-                        '<div id="BtnPreviewInflight" style="display:inline-block;background:' + cam.s1 + ';color:#ffffff;font-size:12px;font-weight:700;padding:7px 18px;border-radius:6px;cursor:pointer;">Preview Chart Now</div>' +
+                        '<div style="background:#2B303B;border-radius:' + cardRad + ';padding:' + cardPad + ';max-width:' + cardMaxW + ';width:100%;text-align:center;box-sizing:border-box;">' +
+                        '<div style="color:' + (cam.accent || "#38bdf8") + ';font-size:' + hdrFs + ';font-weight:800;letter-spacing:0.9px;margin-bottom:' + mbSm + ';">IN-FLIGHT LOW-POWER STANDBY  |  WHEELS OFF</div>' +
+                        '<div style="color:#ffffff;font-size:' + titleFs + ';font-weight:800;line-height:1.25;margin-bottom:' + mbSm + ';">Lido Ground Chart Paused During Flight</div>' +
+                        '<div style="color:#cbd5e1;font-size:' + subFs + ';line-height:1.55;margin-bottom:' + mbLg + ';">Chart rendering is automatically suspended while airborne.<br/>Auto-resumes at Touchdown (Wheels-On) at <strong>' + arrIcaoS + '</strong> (Stand ' + arrGateS + ' | RWY ' + arrRwyS + ').</div>' +
+                        '<div id="BtnPreviewInflight" style="display:inline-block;background:' + cam.s1 + ';color:#ffffff;font-size:' + btnFs + ';font-weight:800;padding:' + btnPad + ';border-radius:' + btnRad + ';cursor:pointer;user-select:none;touch-action:manipulation;">Preview Chart Now</div>' +
                         '</div>';
                     let btnPrev = standbyOverlay.querySelector("#BtnPreviewInflight");
                     if (btnPrev) {
-                        btnPrev.addEventListener("click", () => {
+                        this.bindReliableBtn(btnPrev, () => {
                             this.inflightPreviewOverride = true;
                             this.activePhase = "arrival";
                             this.followAircraft = false;
@@ -2305,6 +3259,7 @@ class GSXGateFinderPanel extends TemplateElement {
         let chartSig = JSON.stringify([
             this.activePhase, aptData.icao, aptData.gate, aptData.selected_runway,
             tr.clearance_text, aptData.custom_taxi_mode, aptData.atc_taxi_via,
+            tr.unused_via_indices || [],
             uAc.connected, acLatGrid, acLonGrid, acHdgGrid, cam.s1
         ]);
 
@@ -2487,22 +3442,61 @@ class GSXGateFinderPanel extends TemplateElement {
     populateClearancePillsContainer(container, aptData, cam) {
         if (!container || !aptData) return;
         let tr = aptData.taxi_route || {};
-        let gateVal = aptData.gate || "N/A";
-        if (aptData.osm && gateVal !== "N/A") gateVal = "Stand " + gateVal;
+        let gateVal = aptData.gate_display || aptData.gate || "N/A";
         let selRwy = aptData.selected_runway || "RWY";
         let detExit = tr.detected_exit || "";
-        let clearanceStr = (tr.clearance_text || ("Stand " + gateVal + " -> RWY " + selRwy)).replace(/\u2794/g, "->");
-        let items = this.buildClearancePillsModel(clearanceStr, selRwy, detExit);
+        let selRwyClean = String(selRwy).replace(/^RWY\s*/i, "").trim().toUpperCase();
+        let isCustomMode = Boolean(aptData.custom_taxi_mode);
+        let unusedViaIndices = Array.isArray(tr.unused_via_indices) ? tr.unused_via_indices : [];
+        let unusedIdxMap = {};
+        unusedViaIndices.forEach(idxVal => { unusedIdxMap[Number(idxVal)] = true; });
+
+        let items = [];
+        if (isCustomMode) {
+            // In custom_taxi_mode, populate editable pills directly from user's ordered atc_taxi_via list
+            let isArr = (this.activePhase === "arrival");
+            let userVia = Array.isArray(aptData.atc_taxi_via) ? aptData.atc_taxi_via : [];
+            let standItem = { kind: "STAND_PILL", text: "Stand " + gateVal };
+            let rwyItem = { kind: "RWY_DROPDOWN", text: "RWY " + (selRwyClean || "--") };
+            let viaItems = [];
+            if (userVia.length > 0) {
+                for (let vi = 0; vi < userVia.length; vi++) {
+                    let vTok = String(userVia[vi] || "").trim().toUpperCase();
+                    if (!vTok) continue;
+                    viaItems.push({
+                        kind: "CUSTOM_VIA",
+                        text: vTok,
+                        viaIdx: vi,
+                        isUnused: Boolean(unusedIdxMap[vi])
+                    });
+                }
+            } else {
+                viaItems.push({ kind: "HINT", text: "Click Taxiways" });
+            }
+            if (isArr) {
+                items = [rwyItem].concat(viaItems, [standItem]);
+            } else {
+                items = [standItem].concat(viaItems, [rwyItem]);
+            }
+        } else {
+            let clearanceStr = (tr.clearance_text || ("Stand " + gateVal + " -> RWY " + selRwy)).replace(/\u2794/g, "->");
+            items = this.buildClearancePillsModel(clearanceStr, selRwy, detExit);
+        }
 
         let availRwys = (aptData.available_runways || []).slice();
-        let selRwyClean = String(selRwy).replace(/^RWY\s*/i, "").trim().toUpperCase();
         if (selRwyClean && availRwys.indexOf(selRwyClean) === -1) {
             availRwys.unshift(selRwyClean);
         }
 
         let isEfbMode = Boolean(window.IS_MSFS_EFB_APP);
+        let uiS = isEfbMode ? 1.0 : this.getUiScale();
+        let padS = 1.0 + (uiS - 1.0) * 0.45;
+        let spS = 1.0 + (uiS - 1.0) * 0.45;
+        let scPx = (v) => (Math.round(v * uiS * 10) / 10) + "px";
+        let padPx = (v) => (Math.round(v * padS * 10) / 10) + "px";
+        let spPx = (v) => (Math.round(v * spS * 10) / 10) + "px";
         let pool = [cam.s1, cam.s2, cam.s3, cam.s4, cam.s5 || cam.s2, cam.s6 || cam.s3];
-        let sig = JSON.stringify({ items: items, avail: availRwys, pool: pool, atc: aptData.atc_runway, custom: aptData.custom_taxi_mode, via: aptData.atc_taxi_via, efb: isEfbMode, v: 3 });
+        let sig = JSON.stringify({ items: items, avail: availRwys, pool: pool, atc: aptData.atc_runway, custom: isCustomMode, via: aptData.atc_taxi_via, unused: unusedViaIndices, efb: isEfbMode, uiS: uiS, v: 6 });
         if (container.getAttribute("data-sig") === sig) return;
         container.setAttribute("data-sig", sig);
         container.innerHTML = "";
@@ -2513,7 +3507,9 @@ class GSXGateFinderPanel extends TemplateElement {
 
         let pillBaseCss = isEfbMode
             ? "display:inline-flex;align-items:center;min-height:0 !important;height:auto !important;background:transparent !important;font-size:13px;font-weight:800;padding:2px 0;margin-right:0;margin-bottom:5px;white-space:nowrap;"
-            : "display:inline-flex;align-items:center;justify-content:center;min-width:54px;min-height:40px;height:40px;color:#ffffff;font-size:14px;font-weight:700;padding:9px 18px;border-radius:8px;margin-right:8px;margin-bottom:8px;white-space:nowrap;box-sizing:border-box;";
+            : (uiS <= 1.01
+                ? "display:inline-flex;align-items:center;justify-content:center;min-width:54px;min-height:40px;height:40px;color:#ffffff;font-size:14px;font-weight:700;padding:9px 18px;border-radius:8px;margin-right:8px;margin-bottom:8px;white-space:nowrap;box-sizing:border-box;"
+                : ("display:inline-flex;align-items:center;justify-content:center;min-width:" + padPx(52) + ";min-height:" + padPx(38) + ";height:auto;line-height:1.15;color:#ffffff;font-size:" + scPx(14) + ";font-weight:700;padding:" + padPx(7) + " " + padPx(14) + ";border-radius:8px;margin-right:" + spPx(8) + ";margin-bottom:" + spPx(8) + ";white-space:nowrap;box-sizing:border-box;"));
 
         items.forEach((item, idx) => {
             let bg = pool[idx % pool.length];
@@ -2530,16 +3526,19 @@ class GSXGateFinderPanel extends TemplateElement {
                 ddWrap.className = "rwy-dropdown-wrap";
                 ddWrap.style.cssText = isEfbMode
                     ? "position:relative;display:inline-flex;align-items:center;flex-shrink:0;margin-right:0;margin-bottom:5px;z-index:500;"
-                    : "position:relative;display:inline-block;flex-shrink:0;margin-right:8px;margin-bottom:8px;";
+                    : ("position:relative;display:inline-block;flex-shrink:0;margin-right:" + spPx(8) + ";margin-bottom:" + spPx(8) + ";");
 
                 let ddBtn = document.createElement("div");
                 ddBtn.className = "clearance-pill rwy-dropdown-pill";
                 ddBtn.style.cssText = isEfbMode
                     ? ("display:inline-flex;align-items:center;justify-content:center;min-width:0 !important;min-height:22px !important;height:22px !important;line-height:1 !important;padding:0 8px !important;border-radius:5px;cursor:pointer;background:rgba(255,255,255,0.06) !important;border:1.5px solid " + txtCol + ";color:" + txtCol + ";font-size:12.5px;font-weight:800;white-space:nowrap;box-sizing:border-box;")
                     : (pillBaseCss + "margin-right:0;margin-bottom:0;cursor:pointer;background-color:" + bg + ";");
+                let chevW = isEfbMode ? 9 : Math.round(9 * padS);
+                let chevH = isEfbMode ? 6 : Math.round(6 * padS);
+                let chevMl = isEfbMode ? "5px" : spPx(6);
                 ddBtn.innerHTML =
                     '<span>' + item.text + '</span>' +
-                    '<svg width="9" height="6" viewBox="0 0 10 6" style="flex-shrink:0;margin-left:5px;">' +
+                    '<svg width="' + chevW + '" height="' + chevH + '" viewBox="0 0 10 6" style="flex-shrink:0;margin-left:' + chevMl + ';">' +
                     '<path d="M1 1 L5 5 L9 1" stroke="' + (isEfbMode ? txtCol : "#ffffff") + '" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>' +
                     '</svg>';
 
@@ -2547,7 +3546,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 ddMenu.className = "rwy-dropdown-menu hidden";
                 ddMenu.style.cssText = isEfbMode
                     ? "position:absolute;top:calc(100% + 5px);left:50%;transform:translateX(-50%);min-width:142px;max-height:210px;overflow-y:auto;background-color:#0F172A;border:1.5px solid #38BDF8;border-radius:8px;box-shadow:0 12px 28px rgba(0,0,0,0.95);z-index:99999;padding:4px;"
-                    : "position:absolute;top:calc(100% + 4px);left:0;min-width:118px;background-color:#1B1E24;border:1px solid #4B5563;border-radius:7px;box-shadow:0 8px 20px rgba(0,0,0,0.85);z-index:300;overflow:hidden;padding:3px;";
+                    : ("position:absolute;top:calc(100% + 4px);left:0;min-width:" + Math.round(118 * padS) + "px;background-color:#1B1E24;border:1px solid #4B5563;border-radius:7px;box-shadow:0 8px 20px rgba(0,0,0,0.85);z-index:300;overflow:hidden;padding:" + padPx(3) + ";");
 
                 availRwys.forEach(r => {
                     let rClean = String(r).replace(/^RWY\s*/i, "").trim().toUpperCase();
@@ -2556,7 +3555,7 @@ class GSXGateFinderPanel extends TemplateElement {
                     row.className = "rwy-dropdown-item";
                     row.style.cssText = isEfbMode
                         ? ("padding:7px 10px;font-size:13px;font-weight:800;color:" + (isSelR ? "#38BDF8" : "#F8FAFC") + ";cursor:pointer;display:flex;justify-content:space-between;align-items:center;border-radius:5px;margin-bottom:2px;background-color:" + (isSelR ? "rgba(56,189,248,0.18)" : "rgba(30,41,59,0.85)") + ";")
-                        : ("padding:6px 10px;font-size:11.5px;font-weight:700;color:#ffffff;cursor:pointer;display:flex;justify-content:space-between;align-items:center;border-radius:5px;margin-bottom:2px;background-color:" + (isSelR ? cam.s1 : "#2B303B") + ";");
+                        : ("padding:" + padPx(6) + " " + padPx(10) + ";font-size:" + scPx(11.5) + ";font-weight:700;color:#ffffff;cursor:pointer;display:flex;justify-content:space-between;align-items:center;border-radius:5px;margin-bottom:" + spPx(3) + ";background-color:" + (isSelR ? cam.s1 : "#2B303B") + ";");
 
                     let lbl = document.createElement("span");
                     lbl.innerText = "RWY " + rClean;
@@ -2600,25 +3599,49 @@ class GSXGateFinderPanel extends TemplateElement {
             } else {
                 let p = document.createElement("span");
                 p.className = "clearance-pill";
-                p.style.cssText = isEfbMode
-                    ? (pillBaseCss + "color:" + txtCol + ";")
-                    : (pillBaseCss + "background-color:" + bg + ";");
-                p.innerText = item.text;
-                let pTxtU = String(item.text || "").trim().toUpperCase();
-                let isTwyPill = (
-                    item.kind === "NORMAL" &&
-                    pTxtU.indexOf("STAND ") !== 0 &&
-                    pTxtU.indexOf("RWY ") !== 0 &&
-                    pTxtU.indexOf("HOLD SHORT") !== 0 &&
-                    pTxtU.indexOf("CLICK TAXIWAYS") === -1
-                );
-                if (isTwyPill) {
+                if (item.kind === "CUSTOM_VIA") {
+                    if (item.isUnused) {
+                        p.style.cssText = isEfbMode
+                            ? (pillBaseCss + "color:#FBBF24;text-decoration:underline dotted #FBBF24;")
+                            : (pillBaseCss + "background-color:#B45309;color:#FEF3C7;");
+                        p.innerText = item.text + " !";
+                        p.title = "Taxiway " + item.text + " not found or unreachable on route - Click to remove";
+                    } else {
+                        p.style.cssText = isEfbMode
+                            ? (pillBaseCss + "color:" + txtCol + ";")
+                            : (pillBaseCss + "background-color:" + bg + ";");
+                        p.innerText = item.text;
+                        p.title = "Click to remove " + item.text + " (step #" + (item.viaIdx + 1) + ")";
+                    }
                     p.style.cursor = "pointer";
-                    p.title = "Click to remove " + item.text + " from route";
                     p.addEventListener("click", (e) => {
                         e.stopPropagation();
-                        this.requestTaxiViaChange({ remove: item.text });
+                        this.requestTaxiViaChange({ removeIdx: item.viaIdx });
                     });
+                } else {
+                    p.style.cssText = isEfbMode
+                        ? (pillBaseCss + "color:" + txtCol + ";")
+                        : (pillBaseCss + "background-color:" + bg + ";");
+                    p.innerText = item.text;
+                    let pTxtU = String(item.text || "").trim().toUpperCase();
+                    let isTwyPill = (
+                        item.kind === "NORMAL" &&
+                        pTxtU.indexOf("STAND ") !== 0 &&
+                        pTxtU.indexOf("RWY ") !== 0 &&
+                        pTxtU.indexOf("HOLD SHORT") !== 0 &&
+                        pTxtU.indexOf("CLICK TAXIWAYS") === -1 &&
+                        pTxtU !== "DIRECT" &&
+                        pTxtU !== "APRON" &&
+                        pTxtU !== "ENTERED"
+                    );
+                    if (isTwyPill) {
+                        p.style.cursor = "pointer";
+                        p.title = "Click to remove " + item.text + " from route";
+                        p.addEventListener("click", (e) => {
+                            e.stopPropagation();
+                            this.requestTaxiViaChange({ remove: item.text });
+                        });
+                    }
                 }
                 container.appendChild(p);
             }
@@ -2642,6 +3665,13 @@ class GSXGateFinderPanel extends TemplateElement {
         let cam = this.getCamaieu(flightData);
         let isDep = (this.activePhase === "departure");
         let isEfbMode = Boolean(window.IS_MSFS_EFB_APP);
+        let uiS = isEfbMode ? 1.0 : this.getUiScale();
+        let padS = 1.0 + (uiS - 1.0) * 0.45;
+        let spS = 1.0 + (uiS - 1.0) * 0.45;
+        let scPx = (v) => (Math.round(v * uiS * 10) / 10) + "px";
+        let padPx = (v) => (Math.round(v * padS * 10) / 10) + "px";
+        let spPx = (v) => (Math.round(v * spS * 10) / 10) + "px";
+        let stackInfoRows = (!isEfbMode && uiS >= 1.5);
 
         // ============================================================
         // CARD 1: Airport & Assigned Stand Hero Card
@@ -2650,20 +3680,30 @@ class GSXGateFinderPanel extends TemplateElement {
         gateCard.className = "efb-card";
         gateCard.style.cssText = isEfbMode
             ? "background-color:transparent;border-bottom:1px solid rgba(255,255,255,0.08);border-radius:0;padding:18px 8px 22px 8px;margin-bottom:10px;box-sizing:border-box;flex-shrink:0;overflow:visible;text-align:center;"
-            : "background-color:#1B1E24;border-radius:10px;padding:14px 12px;margin-bottom:8px;box-sizing:border-box;flex-shrink:0;";
+            : ("background-color:#1B1E24;border-radius:10px;padding:" + padPx(14) + " " + padPx(12) + ";margin-bottom:" + spPx(9) + ";box-sizing:border-box;flex-shrink:0;");
 
         let aptTitle = document.createElement("div");
         aptTitle.className = "apt-hero-title";
         aptTitle.style.cssText = isEfbMode
             ? "font-size:15.5px;font-weight:800;color:#F8FAFC;text-align:center;margin-bottom:6px;line-height:1.25;"
-            : "font-size:17px;font-weight:700;color:#ffffff;text-align:center;margin-bottom:4px;line-height:1.25;";
-        aptTitle.innerText = (aptData.icao || "") + (aptData.name ? " - " + aptData.name : "");
-        if (!isDep) {
-            aptTitle.style.cursor = "pointer";
-            aptTitle.title = "Click to change arrival airport or divert to alternate";
+            : ("font-size:" + scPx(17) + ";font-weight:700;color:#ffffff;text-align:center;margin-bottom:" + spPx(5) + ";line-height:1.22;");
+        let aptIcaoS = String(aptData.icao || "").trim().toUpperCase();
+        let aptNameS = String(aptData.name || "").trim();
+        if (aptNameS && aptNameS.toUpperCase() === aptIcaoS) aptNameS = "";
+        aptTitle.innerText = aptIcaoS + (aptNameS ? " - " + aptNameS : "");
+        let canEditHero = !isDep || !this.isAirborneNow();
+        aptTitle.style.cursor = canEditHero ? "pointer" : "default";
+        if (canEditHero) {
+            aptTitle.title = isDep
+                ? "Click to enter or change departure airport ICAO"
+                : "Click to enter or change arrival airport or divert to alternate";
             aptTitle.addEventListener("click", (e) => {
                 e.stopPropagation();
-                this.openChangeArrivalModal();
+                if (isDep && this.isAirborneNow()) {
+                    this.showAirborneDepartureLockedToast();
+                    return;
+                }
+                this.openChangeAirportModal(isDep ? "departure" : "arrival");
             });
         }
         gateCard.appendChild(aptTitle);
@@ -2674,43 +3714,62 @@ class GSXGateFinderPanel extends TemplateElement {
             citySub.className = "apt-hero-city";
             citySub.style.cssText = isEfbMode
                 ? "font-size:12.5px;font-weight:600;color:#94A3B8;text-align:center;margin-bottom:14px;line-height:1.2;"
-                : "font-size:14px;font-weight:700;color:#cbd5e1;text-align:center;margin-bottom:12px;line-height:1.2;";
+                : ("font-size:" + scPx(14) + ";font-weight:700;color:#cbd5e1;text-align:center;margin-bottom:" + spPx(12) + ";line-height:1.2;");
             citySub.innerText = cityStr;
             gateCard.appendChild(citySub);
         }
 
         if (aptData.error && !aptData.osm) {
             let errDiv = document.createElement("div");
-            errDiv.style.cssText = "color:#EF4444;font-size:11px;font-weight:700;text-align:center;margin-bottom:6px;";
+            errDiv.style.cssText = "color:#EF4444;font-size:" + scPx(11) + ";font-weight:700;text-align:center;margin-bottom:" + spPx(6) + ";";
             errDiv.innerText = aptData.error;
             gateCard.appendChild(errDiv);
         }
 
+        let msfsStVal = String(aptData.msfs_stand || "").trim();
+        let gsxAliasVal = String(aptData.gsx_alias || aptData.gate_alias || "").trim();
+        let rawGateDisp = String(aptData.gate_display || aptData.gate || "N/A").trim();
+        let heroGateTxt = (msfsStVal && rawGateDisp !== "N/A")
+            ? ("STAND " + msfsStVal)
+            : (rawGateDisp !== "N/A" ? (rawGateDisp.toUpperCase().indexOf("STAND ") === 0 ? rawGateDisp : ("STAND " + rawGateDisp)) : "N/A");
+        let isLongGate = heroGateTxt.length > 11;
+
         let gateWrap = document.createElement("div");
         gateWrap.className = "gate-hero-pill-wrap";
         gateWrap.style.cssText = isEfbMode
-            ? "display:flex;justify-content:center;align-items:center;margin-top:6px;margin-bottom:18px;"
-            : "display:flex;justify-content:center;align-items:center;margin-top:2px;margin-bottom:15px;";
+            ? ("display:flex;flex-direction:column;justify-content:center;align-items:center;margin-top:6px;margin-bottom:" + (gsxAliasVal ? "14px;" : "18px;"))
+            : ("display:flex;flex-direction:column;justify-content:center;align-items:center;margin-top:2px;margin-bottom:" + spPx(gsxAliasVal ? 10 : 14) + ";");
         let gBadge = document.createElement("div");
         gBadge.className = "gate-hero-pill";
         gBadge.style.cssText = isEfbMode
-            ? ("display:inline-block;background:transparent !important;color:" + this.brightenForText(cam.s1, 0.50) + ";font-size:40px;font-weight:900;padding:0;text-align:center;line-height:1.05;letter-spacing:0.6px;")
-            : ("display:inline-block;color:#ffffff;font-size:30px;font-weight:700;padding:8px 30px;border-radius:9px;text-align:center;min-width:112px;line-height:1.15;box-sizing:border-box;background-color:" + cam.s1 + ";");
-        let gateVal = aptData.gate || "N/A";
-        gBadge.innerText = aptData.osm && gateVal !== "N/A" ? ("Stand " + gateVal) : gateVal;
+            ? ("display:inline-block;background:transparent !important;color:" + this.brightenForText(cam.s1, 0.50) + ";font-size:" + (isLongGate ? "26px" : "34px") + ";font-weight:900;padding:0;text-align:center;line-height:1.05;letter-spacing:0.6px;")
+            : ("display:inline-block;color:#ffffff;font-size:" + scPx(isLongGate ? 20 : 25) + ";font-weight:700;padding:" + padPx(8) + " " + padPx(20) + ";border-radius:9px;text-align:center;min-width:" + padPx(112) + ";line-height:1.15;box-sizing:border-box;background-color:" + cam.s1 + ";");
+        gBadge.innerText = heroGateTxt;
         gateWrap.appendChild(gBadge);
+        if (gsxAliasVal && rawGateDisp !== "N/A") {
+            let aliasBadge = document.createElement("div");
+            aliasBadge.className = "gate-hero-alias";
+            aliasBadge.style.cssText = isEfbMode
+                ? "display:inline-block;margin-top:5px;color:#CBD5E1;font-size:13px;font-weight:700;text-align:center;"
+                : ("display:inline-block;margin-top:" + spPx(6) + ";background-color:#2B303B;color:#E2E8F0;font-size:" + scPx(11.5) + ";font-weight:700;padding:" + padPx(3) + " " + padPx(10) + ";border-radius:6px;text-align:center;");
+            aliasBadge.innerText = gsxAliasVal;
+            gateWrap.appendChild(aliasBadge);
+        }
         gateCard.appendChild(gateWrap);
 
-        // Stand Attributes
+        // Stand Attributes (explicit margins — Coherent GT ignores flexbox gap)
+        let infoGapPx = spPx(7);
         let cellCss = isEfbMode
             ? "background:transparent !important;min-height:0 !important;height:auto !important;font-size:13px;font-weight:700;padding:4px 0;text-align:center;justify-content:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
-            : "flex:1;color:#ffffff;font-size:12px;font-weight:700;padding:8px 8px;border-radius:8px;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;";
+            : ("flex:1;color:#ffffff;font-size:" + scPx(12) + ";font-weight:700;line-height:1.25;padding:" + padPx(8) + " " + padPx(10) + ";border-radius:8px;text-align:center;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? "width:100%;" : ""));
 
         let row1 = document.createElement("div");
         row1.className = "info-pills-row";
         row1.style.cssText = isEfbMode
             ? "display:flex;flex-direction:column;align-items:center;width:100%;gap:8px;margin-bottom:8px;"
-            : "display:flex;flex-direction:row;width:100%;margin-bottom:7px;";
+            : (stackInfoRows
+                ? ("display:flex;flex-direction:column;width:100%;margin-bottom:" + infoGapPx + ";")
+                : ("display:flex;flex-direction:row;width:100%;margin-bottom:" + infoGapPx + ";"));
 
         let fdObj = flightData || this.currentData || {};
         let termStr = String(aptData.terminal || "MAIN APRON").toUpperCase();
@@ -2733,13 +3792,17 @@ class GSXGateFinderPanel extends TemplateElement {
 
         let pBoarding = document.createElement("div");
         pBoarding.className = "info-grid-pill left-col";
-        pBoarding.style.cssText = cellCss + (isEfbMode ? ("margin-right:0;color:" + this.brightenForText(cam.s2, 0.46) + ";") : ("margin-right:7px;background-color:" + cam.s2 + ";"));
+        pBoarding.style.cssText = cellCss + (isEfbMode
+            ? ("margin-right:0;color:" + this.brightenForText(cam.s2, 0.46) + ";")
+            : (stackInfoRows
+                ? ("margin-right:0;margin-bottom:" + infoGapPx + ";background-color:" + cam.s2 + ";")
+                : ("margin-right:" + infoGapPx + ";margin-bottom:0;background-color:" + cam.s2 + ";")));
         pBoarding.innerText = boardingTxt;
         row1.appendChild(pBoarding);
 
         let pWingspan = document.createElement("div");
         pWingspan.className = "info-grid-pill";
-        pWingspan.style.cssText = cellCss + (isEfbMode ? ("color:" + this.brightenForText(cam.s3, 0.46) + ";") : ("background-color:" + cam.s3 + ";"));
+        pWingspan.style.cssText = cellCss + (isEfbMode ? ("color:" + this.brightenForText(cam.s3, 0.46) + ";") : ("margin-bottom:0;background-color:" + cam.s3 + ";"));
         if (aptData.max_wingspan && aptData.max_wingspan < 900) {
             pWingspan.innerText = "Max Wingspan: " + Number(aptData.max_wingspan).toFixed(1) + "m";
         } else {
@@ -2752,7 +3815,9 @@ class GSXGateFinderPanel extends TemplateElement {
         row2.className = "info-pills-row";
         row2.style.cssText = isEfbMode
             ? "display:flex;flex-direction:column;align-items:center;width:100%;gap:8px;"
-            : "display:flex;flex-direction:row;width:100%;";
+            : (stackInfoRows
+                ? "display:flex;flex-direction:column;width:100%;"
+                : "display:flex;flex-direction:row;width:100%;");
 
         let rawSrc = String(aptData.gate_source || "GateFinder").toUpperCase();
         let rawRwySrc = String(aptData.atc_runway_source || aptData.runway_source || "").toUpperCase();
@@ -2763,14 +3828,19 @@ class GSXGateFinderPanel extends TemplateElement {
         else if (rawSrc.indexOf("REASSIGNED") !== -1) cleanSrc = "VATSIM / IVAO";
         else if (rawSrc.indexOf("GSX") !== -1) cleanSrc = "GSX Pro";
 
+        let gsxSt = aptData.gsx_status || {};
+        let gsxVis = !isDep && (gsxSt.visible !== false) && !(fdObj.gsx && fdObj.gsx.installed === false);
+
         let pSource = document.createElement("div");
         pSource.className = "info-grid-pill left-col";
-        pSource.style.cssText = cellCss + (isEfbMode ? ("margin-right:0;color:" + this.brightenForText(cam.s4, 0.48) + ";") : ("margin-right:7px;background-color:" + cam.s4 + ";"));
+        pSource.style.cssText = cellCss + (isEfbMode
+            ? ("margin-right:0;color:" + this.brightenForText(cam.s4, 0.48) + ";")
+            : (stackInfoRows
+                ? ("margin-right:0;margin-bottom:" + (gsxVis ? infoGapPx : "0") + ";background-color:" + cam.s4 + ";")
+                : ("margin-right:" + infoGapPx + ";margin-bottom:0;background-color:" + cam.s4 + ";")));
         pSource.innerText = cleanSrc;
         row2.appendChild(pSource);
 
-        let gsxSt = aptData.gsx_status || {};
-        let gsxVis = !isDep && (gsxSt.visible !== false) && !(fdObj.gsx && fdObj.gsx.installed === false);
         if (gsxVis) {
             let rawGsx = String(gsxSt.label || "").toUpperCase();
             let shortGsx = "GSX Pro: Armed";
@@ -2786,7 +3856,7 @@ class GSXGateFinderPanel extends TemplateElement {
             pGsx.className = "info-grid-pill clickable";
             pGsx.style.cssText = cellCss + (isEfbMode
                 ? ("cursor:pointer;text-decoration:underline;color:" + this.brightenForText(cam.s5 || cam.s2, 0.48) + ";")
-                : ("cursor:pointer;background-color:" + (cam.s5 || cam.s2) + ";"));
+                : ("margin-bottom:0;cursor:pointer;background-color:" + (cam.s5 || cam.s2) + ";"));
             pGsx.innerText = shortGsx;
             pGsx.addEventListener("click", (e) => {
                 e.stopPropagation();
@@ -2803,13 +3873,121 @@ class GSXGateFinderPanel extends TemplateElement {
                     });
             });
             row2.appendChild(pGsx);
-        } else if (!isEfbMode) {
+        } else if (!isEfbMode && !stackInfoRows) {
             let spacer = document.createElement("div");
             spacer.style.cssText = "flex:1;height:1px;";
             row2.appendChild(spacer);
         }
 
         gateCard.appendChild(row2);
+
+        // Flat GSX Profile Generator strip inside Card 1 (explicit margins, no flex gap in Coherent GT)
+        let aptIcaoClean = String(aptData.icao || "").trim().toUpperCase();
+        if (aptIcaoClean) {
+            let profSt = aptData.gsx_profile_status || {};
+            let profCode = String(profSt.status_code || "none");
+            let profLabel = String(profSt.status_label || "No GSX profile");
+            let hasProfBackup = Boolean(profSt.has_backup);
+            let hasGfProf = Boolean(profSt.has_gatefinder_profile);
+            let isHandcrafted = Boolean(profSt.is_handcrafted);
+            let isProfBusy = Boolean(this._gsxProfileBusyIcao && (this._gsxProfileBusyIcao === aptIcaoClean || this._gsxProfileBusyIcao === "ALL"));
+            let profTextColor = (profCode === "gatefinder" || profCode === "both")
+                ? "#4ADE80"
+                : ((profCode === "custom" || profCode === "handcrafted") ? "#CBD5E1" : "#94A3B8");
+
+            let profBox = document.createElement("div");
+            profBox.className = "gsx-prof-strip";
+            profBox.style.cssText = isEfbMode
+                ? "margin-top:12px;padding:8px 6px 2px 6px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;"
+                : ("margin-top:" + spPx(8) + ";padding:" + padPx(7) + " " + padPx(8) + ";background-color:#15181E;border-radius:8px;box-sizing:border-box;width:100%;");
+
+            let profLbl = document.createElement("div");
+            profLbl.style.cssText = isEfbMode
+                ? ("font-size:11px;font-weight:700;color:" + profTextColor + ";margin-bottom:7px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;")
+                : ("font-size:" + scPx(10.5) + ";font-weight:700;color:" + profTextColor + ";margin-bottom:" + spPx(6) + ";line-height:1.25;text-align:left;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;");
+            profLbl.innerText = profLabel;
+            profBox.appendChild(profLbl);
+
+            let profBtnRow = document.createElement("div");
+            profBtnRow.style.cssText = isEfbMode
+                ? "display:flex;flex-direction:row;justify-content:center;align-items:center;flex-wrap:wrap;"
+                : (stackInfoRows
+                    ? "display:flex;flex-direction:column;width:100%;"
+                    : "display:flex;flex-direction:row;width:100%;");
+
+            let btnGen = document.createElement("div");
+            btnGen.className = "gsx-prof-btn";
+            let genBg = isProfBusy ? "#2B303B" : ((hasGfProf || profCode === "custom" || profCode === "handcrafted") ? "#2B303B" : "#0A86C2");
+            btnGen.style.cssText = isEfbMode
+                ? ("display:inline-block;background-color:" + genBg + ";color:#FFFFFF;font-size:11px;font-weight:700;padding:5px 10px;border-radius:6px;cursor:" + (isProfBusy ? "default" : "pointer") + ";user-select:none;margin-right:" + (hasProfBackup && !isProfBusy ? "6px" : "0") + ";margin-bottom:4px;")
+                : ("flex:1;background-color:" + genBg + ";color:#FFFFFF;font-size:" + scPx(10.5) + ";font-weight:700;line-height:1.2;padding:" + padPx(6) + " " + padPx(8) + ";border-radius:6px;text-align:center;cursor:" + (isProfBusy ? "default" : "pointer") + ";user-select:none;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? ("width:100%;margin-bottom:" + (hasProfBackup && !isProfBusy ? spPx(5) : "0") + ";") : ("margin-right:" + (hasProfBackup && !isProfBusy ? spPx(6) : "0") + ";")));
+            btnGen.innerText = isProfBusy
+                ? "Working..."
+                : (hasGfProf ? "Regenerate GSX" : (profCode === "handcrafted" ? "Force Generate GSX" : "Generate GSX Profile"));
+            if (!isProfBusy) {
+                btnGen.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    if (isHandcrafted) {
+                        this.showGsxActionConfirmModal(
+                            "ASOBO / MICROSOFT HANDCRAFTED AIRPORT (" + aptIcaoClean + ")",
+                            "<strong>" + aptIcaoClean + "</strong> is a handcrafted Asobo / Microsoft airport.<br/><br/>" +
+                            "Generating a GateFinder GSX profile can conflict with native GSX Pro jetway replacements. Force-generate anyway?",
+                            "Force Generate",
+                            "#0A86C2",
+                            () => {
+                                this.triggerGenerateGsxProfile(aptIcaoClean, false, true);
+                            }
+                        );
+                    } else {
+                        this.triggerGenerateGsxProfile(aptIcaoClean, false, false);
+                    }
+                });
+            }
+            profBtnRow.appendChild(btnGen);
+
+            if (hasProfBackup && !isProfBusy) {
+                let btnRestore = document.createElement("div");
+                btnRestore.className = "gsx-prof-btn";
+                btnRestore.style.cssText = isEfbMode
+                    ? "display:inline-block;background-color:#374151;color:#FFFFFF;font-size:11px;font-weight:700;padding:5px 10px;border-radius:6px;cursor:pointer;user-select:none;margin-bottom:4px;"
+                    : ("flex:1;background-color:#374151;color:#FFFFFF;font-size:" + scPx(10.5) + ";font-weight:700;line-height:1.2;padding:" + padPx(6) + " " + padPx(8) + ";border-radius:6px;text-align:center;cursor:pointer;user-select:none;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? "width:100%;" : ""));
+                btnRestore.innerText = "Restore Original Profile";
+                btnRestore.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    this.triggerRestoreGsxProfile(aptIcaoClean);
+                });
+                profBtnRow.appendChild(btnRestore);
+            }
+
+            profBox.appendChild(profBtnRow);
+
+            // Secondary compact flat button: Clear All GateFinder GSX Profiles (leaves 3rd-party & backup untouched)
+            if (!isProfBusy) {
+                let btnClearAll = document.createElement("div");
+                btnClearAll.className = "gsx-prof-btn";
+                btnClearAll.style.cssText = isEfbMode
+                    ? "display:inline-block;background-color:#2B303B;color:#CBD5E1;font-size:10.5px;font-weight:700;padding:4px 10px;border-radius:6px;cursor:pointer;user-select:none;margin-top:4px;"
+                    : ("width:100%;background-color:#2B303B;color:#CBD5E1;font-size:" + scPx(10) + ";font-weight:700;line-height:1.2;padding:" + padPx(5) + " " + padPx(8) + ";border-radius:6px;text-align:center;cursor:pointer;user-select:none;margin-top:" + spPx(5) + ";box-sizing:border-box;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;");
+                btnClearAll.innerText = "Clear All GF GSX Profiles";
+                btnClearAll.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    this.showGsxActionConfirmModal(
+                        "CLEAR ALL GATEFINDER GSX PROFILES",
+                        "Delete all <strong>gatefinder_*.ini</strong> and <strong>gatefinder_*.py</strong> files from your GSX MSFS folder?<br/><br/>" +
+                        "All third-party GSX profiles and <strong>_GateFinder_Backup</strong> stay untouched.",
+                        "Clear All",
+                        "#374151",
+                        () => {
+                            this.triggerClearAllGsxProfiles();
+                        }
+                    );
+                });
+                profBox.appendChild(btnClearAll);
+            }
+
+            gateCard.appendChild(profBox);
+        }
+
         sidebar.appendChild(gateCard);
 
         // ============================================================
@@ -2819,31 +3997,31 @@ class GSXGateFinderPanel extends TemplateElement {
         routeCard.className = "efb-card";
         routeCard.style.cssText = isEfbMode
             ? "background-color:transparent;border-bottom:1px solid rgba(255,255,255,0.08);border-radius:0;padding:18px 8px 22px 8px;margin-bottom:10px;box-sizing:border-box;flex:0 0 auto;display:flex;flex-direction:column;align-items:center;text-align:center;overflow:visible;"
-            : "background-color:#1B1E24;border-radius:10px;padding:14px 12px;margin-bottom:8px;box-sizing:border-box;flex:0 0 auto;display:flex;flex-direction:column;overflow:visible;";
+            : ("background-color:#1B1E24;border-radius:10px;padding:" + padPx(14) + " " + padPx(12) + ";margin-bottom:" + spPx(9) + ";box-sizing:border-box;flex:0 0 auto;display:flex;flex-direction:column;overflow:visible;");
 
         let stBanner = document.createElement("div");
         stBanner.id = "LiveStatusBanner";
         stBanner.className = "live-status-pill";
         stBanner.style.cssText = isEfbMode
             ? "background:transparent !important;min-height:0 !important;color:#38BDF8;font-size:10.5px;font-weight:800;padding:0;text-align:center;justify-content:center;width:100%;margin-bottom:14px;white-space:nowrap;"
-            : "background-color:#2B303B;color:#ffffff;font-size:11.5px;font-weight:700;padding:8px 12px;border-radius:8px;text-align:center;margin-bottom:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+            : ("background-color:#2B303B;color:#ffffff;font-size:" + scPx(11.5) + ";font-weight:700;line-height:1.25;padding:" + padPx(8) + " " + padPx(12) + ";border-radius:8px;text-align:center;margin-bottom:" + spPx(12) + ";white-space:" + (uiS >= 1.4 ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;");
         routeCard.appendChild(stBanner);
 
         let clearHdrRow = document.createElement("div");
         clearHdrRow.style.cssText = isEfbMode
             ? "display:flex;flex-direction:row;align-items:center;justify-content:center;gap:6px;width:100%;margin-bottom:12px;flex-wrap:wrap;"
-            : "display:flex;flex-direction:row;align-items:center;justify-content:space-between;width:100%;margin-bottom:9px;";
+            : ("display:flex;flex-direction:row;align-items:center;justify-content:space-between;width:100%;margin-bottom:" + spPx(10) + ";flex-wrap:wrap;");
 
         let clearHdr = document.createElement("div");
         clearHdr.className = "section-header-white";
         clearHdr.style.cssText = isEfbMode
             ? "font-size:11.5px;font-weight:800;color:#94A3B8;letter-spacing:0.6px;white-space:nowrap;"
-            : "font-size:12.5px;font-weight:700;color:#ffffff;letter-spacing:0.35px;white-space:nowrap;";
+            : ("font-size:" + scPx(12.5) + ";font-weight:700;color:#ffffff;letter-spacing:0.35px;white-space:nowrap;margin-right:" + spPx(8) + ";margin-bottom:" + (uiS >= 1.5 ? spPx(4) : "0") + ";");
         clearHdr.innerText = "ATC TAXI CLEARANCE";
         clearHdrRow.appendChild(clearHdr);
 
         let twyBtnGroup = document.createElement("div");
-        twyBtnGroup.style.cssText = "display:inline-flex;align-items:center;gap:4px;";
+        twyBtnGroup.style.cssText = "display:inline-flex;align-items:center;margin-bottom:" + (uiS >= 1.5 ? spPx(4) : "0") + ";";
 
         let btnClearTwy = document.createElement("span");
         btnClearTwy.id = "BtnClearTaxiVia";
@@ -2885,13 +4063,13 @@ class GSXGateFinderPanel extends TemplateElement {
         secCard.className = "efb-card efb-card-expand";
         secCard.style.cssText = isEfbMode
             ? "background-color:transparent;border-radius:0;padding:18px 8px 22px 8px;margin-bottom:0;box-sizing:border-box;flex:0 0 auto;display:flex;flex-direction:column;align-items:center;text-align:center;overflow:visible;"
-            : "background-color:#1B1E24;border-radius:10px;padding:14px 12px;margin-bottom:0;box-sizing:border-box;flex:1 1 auto;display:flex;flex-direction:column;min-height:110px;overflow:hidden;";
+            : ("background-color:#1B1E24;border-radius:10px;padding:" + padPx(14) + " " + padPx(12) + ";margin-bottom:0;box-sizing:border-box;flex:1 1 auto;display:flex;flex-direction:column;min-height:" + padPx(110) + ";overflow:hidden;");
 
         let secTitle = document.createElement("div");
         secTitle.className = "section-header-white";
         secTitle.style.cssText = isEfbMode
             ? "font-size:11.5px;font-weight:800;color:#94A3B8;text-align:center;width:100%;margin-bottom:12px;letter-spacing:0.6px;white-space:nowrap;flex-shrink:0;"
-            : "font-size:12.5px;font-weight:700;color:#ffffff;margin-bottom:9px;letter-spacing:0.35px;white-space:nowrap;flex-shrink:0;";
+            : ("font-size:" + scPx(12.5) + ";font-weight:700;color:#ffffff;margin-bottom:" + spPx(9) + ";letter-spacing:0.35px;white-space:nowrap;flex-shrink:0;");
         secTitle.innerText = "TRAFFIC & STAND STATUS";
         secCard.appendChild(secTitle);
 
@@ -2900,7 +4078,7 @@ class GSXGateFinderPanel extends TemplateElement {
         trafficWrap.className = "pills-flow-wrap";
         trafficWrap.style.cssText = isEfbMode
             ? "display:flex;flex-wrap:wrap;justify-content:center;text-align:center;width:100%;gap:8px;align-content:start;"
-            : "display:grid;grid-template-columns:repeat(auto-fill,minmax(88px,1fr));gap:5px;overflow-y:auto;flex:1 1 auto;min-height:0;align-content:start;padding-right:4px;";
+            : ("display:grid;grid-template-columns:repeat(auto-fill,minmax(" + Math.round(90 * Math.min(1.85, uiS)) + "px,1fr));grid-gap:" + spPx(6) + ";gap:" + spPx(6) + ";overflow-y:auto;flex:1 1 auto;min-height:0;align-content:start;padding-right:4px;");
         secCard.appendChild(trafficWrap);
 
         sidebar.appendChild(secCard);
@@ -2939,16 +4117,22 @@ class GSXGateFinderPanel extends TemplateElement {
 
         let isCustomTwy = Boolean(aptData.custom_taxi_mode);
         let isClearedEmpty = isCustomTwy && (!aptData.atc_taxi_via || aptData.atc_taxi_via.length === 0);
+        let uiS = isEfbMode ? 1.0 : this.getUiScale();
+        let padS = 1.0 + (uiS - 1.0) * 0.45;
+        let spS = 1.0 + (uiS - 1.0) * 0.45;
+        let scPx = (v) => (Math.round(v * uiS * 10) / 10) + "px";
+        let padPx = (v) => (Math.round(v * padS * 10) / 10) + "px";
+        let spPx = (v) => (Math.round(v * spS * 10) / 10) + "px";
         let btnClearTwy = this.querySelector("#BtnClearTaxiVia");
         let btnAutoTwy = this.querySelector("#BtnAutoTaxiVia");
         if (btnClearTwy) {
-            btnClearTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:18px;padding:0 6px;border-radius:4px;font-size:9.5px;font-weight:800;cursor:pointer;user-select:none;" +
+            btnClearTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:" + padPx(20) + ";padding:0 " + padPx(8) + ";margin-right:" + spPx(6) + ";border-radius:4px;font-size:" + scPx(9.5) + ";font-weight:800;cursor:pointer;user-select:none;" +
                 (isClearedEmpty
                     ? "background:#065F46;color:#A7F3D0;border:1px solid #10B981;"
                     : "background:#2B303B;color:#CBD5E1;border:1px solid rgba(255,255,255,0.12);");
         }
         if (btnAutoTwy) {
-            btnAutoTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:18px;padding:0 6px;border-radius:4px;font-size:9.5px;font-weight:800;cursor:pointer;user-select:none;" +
+            btnAutoTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:" + padPx(20) + ";padding:0 " + padPx(8) + ";border-radius:4px;font-size:" + scPx(9.5) + ";font-weight:800;cursor:pointer;user-select:none;" +
                 (!isCustomTwy
                     ? ("background:" + cam.s1 + ";color:#FFFFFF;border:1px solid rgba(255,255,255,0.18);")
                     : "background:#2B303B;color:#CBD5E1;border:1px solid rgba(255,255,255,0.12);");
@@ -2962,7 +4146,7 @@ class GSXGateFinderPanel extends TemplateElement {
         let trafficWrap = this.querySelector("#TrafficPillsContainer");
         if (trafficWrap) {
             let tStr = String(aptData.bypassed_summary || "VATSIM / IVAO: Stand clear of online traffic").trim();
-            let tKey = tStr + "|" + cam.s1 + "|" + cam.s2 + "|" + isEfbMode + "|v2";
+            let tKey = tStr + "|" + cam.s1 + "|" + cam.s2 + "|" + isEfbMode + "|" + uiS + "|v4";
             if (trafficWrap.getAttribute("data-key") !== tKey) {
                 trafficWrap.setAttribute("data-key", tKey);
                 trafficWrap.innerHTML = "";
@@ -2992,7 +4176,7 @@ class GSXGateFinderPanel extends TemplateElement {
                     sp.className = "traffic-pill";
                     sp.style.cssText = isEfbMode
                         ? ("display:inline-flex;align-items:center;justify-content:center;min-height:0 !important;background:transparent !important;color:" + this.brightenForText(pool[0], 0.46) + ";font-size:12.5px;font-weight:700;padding:2px 0;text-align:center;white-space:normal;line-height:1.35;")
-                        : ("display:inline-flex;align-items:center;justify-content:center;color:#ffffff;font-size:12px;font-weight:700;padding:6px 12px;border-radius:8px;white-space:nowrap;box-sizing:border-box;background-color:" + pool[0] + ";");
+                        : ("display:inline-flex;align-items:center;justify-content:center;color:#ffffff;font-size:" + scPx(12) + ";font-weight:700;padding:" + padPx(6) + " " + padPx(12) + ";border-radius:8px;white-space:" + (uiS > 1.05 ? "normal" : "nowrap") + ";text-align:center;line-height:1.3;box-sizing:border-box;background-color:" + pool[0] + ";");
                     sp.innerText = tokens[0];
                     trafficWrap.appendChild(sp);
                 } else {
@@ -3003,15 +4187,16 @@ class GSXGateFinderPanel extends TemplateElement {
                         trafficWrap.style.gap = "8px";
                     } else {
                         trafficWrap.style.display = "grid";
-                        trafficWrap.style.gridTemplateColumns = "repeat(auto-fill, minmax(88px, 1fr))";
-                        trafficWrap.style.gap = "5px";
+                        trafficWrap.style.gridTemplateColumns = "repeat(auto-fill, minmax(" + Math.round(90 * Math.min(1.85, uiS)) + "px, 1fr))";
+                        trafficWrap.style.gridGap = spPx(6);
+                        trafficWrap.style.gap = spPx(6);
                     }
                     tokens.forEach((tok, idx) => {
                         let sp = document.createElement("span");
                         sp.className = "traffic-pill";
                         sp.style.cssText = isEfbMode
                             ? ("display:inline-flex;align-items:center;justify-content:center;min-height:0 !important;background:transparent !important;color:" + this.brightenForText(pool[idx % pool.length], 0.46) + ";font-size:12.5px;font-weight:700;padding:2px 0;text-align:center;")
-                            : ("display:inline-flex;align-items:center;justify-content:center;color:#ffffff;font-size:11px;font-weight:700;padding:6px 4px;border-radius:7px;white-space:nowrap;box-sizing:border-box;width:100%;background-color:" + pool[idx % pool.length] + ";");
+                            : ("display:inline-flex;align-items:center;justify-content:center;color:#ffffff;font-size:" + scPx(11) + ";font-weight:700;padding:" + padPx(6) + " " + padPx(8) + ";border-radius:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;width:100%;background-color:" + pool[idx % pool.length] + ";");
                         sp.innerText = tok;
                         trafficWrap.appendChild(sp);
                     });
@@ -3039,6 +4224,225 @@ class GSXGateFinderPanel extends TemplateElement {
                 }
             }
         }
+    }
+
+    showGsxProfileToast(msg, isError) {
+        let efb = this.querySelector("#EFBContainer") || this;
+        let toast = this.querySelector("#GsxProfileToast");
+        let isFenix = Boolean(window.IS_FENIX_EFB_APP);
+        if (!toast) {
+            toast = document.createElement("div");
+            toast.id = "GsxProfileToast";
+            efb.appendChild(toast);
+        }
+        toast.style.cssText =
+            "position:absolute;top:" + (isFenix ? "74px" : "56px") + ";left:50%;transform:translateX(-50%);" +
+            "background-color:#2B303B;color:" + (isError ? "#F87171" : "#4ADE80") + ";" +
+            "font-size:" + (isFenix ? "18px" : "13px") + ";font-weight:700;" +
+            "padding:" + (isFenix ? "12px 22px" : "9px 18px") + ";border-radius:8px;" +
+            "z-index:130;pointer-events:none;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,0.65);";
+        toast.innerText = msg;
+        toast.style.display = "block";
+        if (this._gsxProfToastTimer) clearTimeout(this._gsxProfToastTimer);
+        this._gsxProfToastTimer = setTimeout(() => {
+            if (toast) toast.style.display = "none";
+        }, 4200);
+    }
+
+    showGsxActionConfirmModal(headerTxt, bodyHtml, confirmLabel, confirmBg, onConfirm) {
+        let efb = this.querySelector("#EFBContainer") || this;
+        let modal = this.querySelector("#GsxBackupConfirmModal");
+        if (!modal) {
+            modal = document.createElement("div");
+            modal.id = "GsxBackupConfirmModal";
+            modal.className = "atc-modal-overlay hidden";
+            modal.innerHTML =
+                '<div class="atc-modal-card">' +
+                '<div id="GsxBakModalHeader" class="atc-modal-header"></div>' +
+                '<div id="GsxBakModalText" class="atc-modal-text"></div>' +
+                '<div class="atc-modal-actions">' +
+                '<div id="BtnGsxBakCancel" class="atc-modal-btn" style="background-color:#2B303B;margin-right:8px;">Cancel</div>' +
+                '<div id="BtnGsxBakProceed" class="atc-modal-btn" style="background-color:#0A86C2;">Confirm</div>' +
+                '</div></div>';
+            efb.appendChild(modal);
+        }
+        let hdr = modal.querySelector("#GsxBakModalHeader");
+        let txt = modal.querySelector("#GsxBakModalText");
+        let btnCancel = modal.querySelector("#BtnGsxBakCancel");
+        let btnProceed = modal.querySelector("#BtnGsxBakProceed");
+        if (hdr) hdr.innerText = headerTxt;
+        if (txt) txt.innerHTML = bodyHtml;
+        if (btnProceed) {
+            btnProceed.innerText = confirmLabel || "Confirm";
+            btnProceed.style.backgroundColor = confirmBg || "#0A86C2";
+        }
+        if (btnCancel) {
+            btnCancel.onclick = (e) => {
+                e.stopPropagation();
+                modal.classList.add("hidden");
+            };
+        }
+        if (btnProceed) {
+            btnProceed.onclick = (e) => {
+                e.stopPropagation();
+                modal.classList.add("hidden");
+                if (onConfirm) onConfirm();
+            };
+        }
+        modal.classList.remove("hidden");
+    }
+
+    showGsxBackupConfirmModal(icao, customFiles, onConfirm) {
+        let filesArr = Array.isArray(customFiles) ? customFiles : [];
+        let filesPrev = filesArr.slice(0, 4).join(", ");
+        if (filesArr.length > 4) filesPrev += " (+" + (filesArr.length - 4) + " more)";
+        this.showGsxActionConfirmModal(
+            "EXISTING GSX PROFILE DETECTED (" + icao + ")",
+            "Existing profile files found: <strong>" + filesPrev + "</strong>.<br/><br/>" +
+            "Move them safely into <strong>_GateFinder_Backup\\" + icao + "\\</strong> and generate " +
+            "<strong>gatefinder_" + icao + ".ini + .py</strong>? You can restore them in one click.",
+            "Backup & Generate",
+            "#0A86C2",
+            onConfirm
+        );
+    }
+
+    triggerGenerateGsxProfile(icao, backupExisting, forceHandcrafted) {
+        if (!icao || this._gsxProfileBusyIcao) return;
+        this._gsxProfileBusyIcao = icao;
+        this.lastSidebarSig = "";
+        if (this.currentData) this.renderData(this.currentData, false);
+        let url = this.getApiBase()
+            + "/api/generate_gsx_profile?icao=" + encodeURIComponent(icao)
+            + "&backup_existing=" + (backupExisting ? "1" : "0")
+            + "&force_handcrafted=" + (forceHandcrafted ? "1" : "0");
+        fetch(url, { cache: "no-store" })
+            .then(r => r.json())
+            .then(res => {
+                this._gsxProfileBusyIcao = "";
+                if (res && res.requires_handcrafted_override) {
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxActionConfirmModal(
+                        "ASOBO / MICROSOFT HANDCRAFTED AIRPORT (" + icao + ")",
+                        "<strong>" + icao + "</strong> is a handcrafted Asobo / Microsoft airport.<br/><br/>" +
+                        "Generating a GateFinder GSX profile can conflict with native GSX Pro jetway replacements. Force-generate anyway?",
+                        "Force Generate",
+                        "#0A86C2",
+                        () => {
+                            this.triggerGenerateGsxProfile(icao, backupExisting, true);
+                        }
+                    );
+                    return;
+                }
+                if (res && res.requires_backup_confirm) {
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxBackupConfirmModal(icao, res.custom_files || [], () => {
+                        this.triggerGenerateGsxProfile(icao, true, Boolean(forceHandcrafted));
+                    });
+                    return;
+                }
+                if (res && res.ok) {
+                    let fd = res.flight_data;
+                    if (fd) {
+                        ["departure", "arrival"].forEach(ph => {
+                            if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
+                                fd[ph].chart_data = this.rawCharts[fd[ph].icao];
+                            }
+                        });
+                        this.currentData = fd;
+                    }
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    let cnt = Number(res.stands_count || 0);
+                    this.showGsxProfileToast("Generated gatefinder_" + icao + ".ini + .py (" + cnt + " stands)", false);
+                } else {
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxProfileToast((res && res.error) ? res.error : "GSX profile generation failed.", true);
+                }
+            })
+            .catch(() => {
+                this._gsxProfileBusyIcao = "";
+                this.lastSidebarSig = "";
+                if (this.currentData) this.renderData(this.currentData, false);
+                this.showGsxProfileToast("Connection error generating GSX profile.", true);
+            });
+    }
+
+    triggerClearAllGsxProfiles() {
+        if (this._gsxProfileBusyIcao) return;
+        this._gsxProfileBusyIcao = "ALL";
+        this.lastSidebarSig = "";
+        if (this.currentData) this.renderData(this.currentData, false);
+        let url = this.getApiBase() + "/api/clear_all_gsx_profiles";
+        fetch(url, { cache: "no-store" })
+            .then(r => r.json())
+            .then(res => {
+                this._gsxProfileBusyIcao = "";
+                if (res && res.ok) {
+                    let fd = res.flight_data;
+                    if (fd) {
+                        ["departure", "arrival"].forEach(ph => {
+                            if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
+                                fd[ph].chart_data = this.rawCharts[fd[ph].icao];
+                            }
+                        });
+                        this.currentData = fd;
+                    }
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxProfileToast(String(res.message || "Cleared GateFinder GSX profiles"), false);
+                } else {
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxProfileToast((res && res.error) ? res.error : "Clear GateFinder GSX profiles failed.", true);
+                }
+            })
+            .catch(() => {
+                this._gsxProfileBusyIcao = "";
+                this.lastSidebarSig = "";
+                if (this.currentData) this.renderData(this.currentData, false);
+                this.showGsxProfileToast("Connection error clearing GSX profiles.", true);
+            });
+    }
+
+    triggerRestoreGsxProfile(icao) {
+        if (!icao || this._gsxProfileBusyIcao) return;
+        this._gsxProfileBusyIcao = icao;
+        this.lastSidebarSig = "";
+        if (this.currentData) this.renderData(this.currentData, false);
+        let url = this.getApiBase() + "/api/restore_gsx_profile?icao=" + encodeURIComponent(icao);
+        fetch(url, { cache: "no-store" })
+            .then(r => r.json())
+            .then(res => {
+                this._gsxProfileBusyIcao = "";
+                if (res && res.ok) {
+                    let fd = res.flight_data;
+                    if (fd) {
+                        ["departure", "arrival"].forEach(ph => {
+                            if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
+                                fd[ph].chart_data = this.rawCharts[fd[ph].icao];
+                            }
+                        });
+                        this.currentData = fd;
+                    }
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxProfileToast("Restored original GSX profile for " + icao, false);
+                } else {
+                    this.lastSidebarSig = "";
+                    if (this.currentData) this.renderData(this.currentData, false);
+                    this.showGsxProfileToast((res && res.error) ? res.error : "GSX restore failed.", true);
+                }
+            })
+            .catch(() => {
+                this._gsxProfileBusyIcao = "";
+                this.lastSidebarSig = "";
+                if (this.currentData) this.renderData(this.currentData, false);
+                this.showGsxProfileToast("Connection error restoring GSX profile.", true);
+            });
     }
 
     showAtcRunwayModal(atcSrc, icao, atcRwy, chosenRwy, onConfirm) {
@@ -3304,12 +4708,16 @@ class GSXGateFinderPanel extends TemplateElement {
                             if (apt.chart_data) {
                                 this.rawCharts[apt.icao] = apt.chart_data;
                                 this.fastCharts[apt.icao] = this.compileFastChart(apt.chart_data);
+                                if (!this.chartStandRevs) this.chartStandRevs = {};
+                                this.chartStandRevs[apt.icao] = Number(apt.chart_data._stand_rev || 0);
                             } else if (this.rawCharts[apt.icao]) {
                                 apt.chart_data = this.rawCharts[apt.icao];
                             }
                         }
                     });
                     this.currentData = d;
+                    if (d.departure) this.syncClientTaxiViaFromApt("departure", d.departure);
+                    if (d.arrival) this.syncClientTaxiViaFromApt("arrival", d.arrival);
                     this.initialFitDone = false;
                     this.lastSidebarSig = "";
                     this.lastChartSig = "";
@@ -3388,7 +4796,21 @@ class GSXGateFinderPanel extends TemplateElement {
         modal.classList.remove("hidden");
     }
 
+    openChangeDepartureModal() {
+        this.openChangeAirportModal("departure");
+    }
+
     openChangeArrivalModal() {
+        this.openChangeAirportModal("arrival");
+    }
+
+    openChangeAirportModal(phase) {
+        let targetPhase = (String(phase || "").toLowerCase() === "departure") ? "departure" : "arrival";
+        let isDep = (targetPhase === "departure");
+        if (isDep && this.isAirborneNow()) {
+            this.showAirborneDepartureLockedToast();
+            return;
+        }
         let mainDisp = this.querySelector("#MainDisplay") || this;
         let modal = this.querySelector("#ChangeArrivalModal");
         if (!modal) {
@@ -3401,7 +4823,7 @@ class GSXGateFinderPanel extends TemplateElement {
                     '<div id="ChangeArrHeader" class="atc-modal-header" style="font-size:11.5px;margin-bottom:8px;">CHANGE ARRIVAL AIRPORT</div>' +
                     '<div id="ChangeArrSub" style="font-size:11.5px;color:#94A3B8;line-height:1.45;margin-bottom:10px;"></div>' +
                     '<div style="display:flex;align-items:center;margin-bottom:10px;">' +
-                        '<span style="font-size:11.5px;font-weight:700;color:#CBD5E1;margin-right:10px;white-space:nowrap;">Arrival ICAO:</span>' +
+                        '<span id="ChangeArrIcaoLabel" style="font-size:11.5px;font-weight:700;color:#CBD5E1;margin-right:10px;white-space:nowrap;">Arrival ICAO:</span>' +
                         '<input id="ChangeArrIcaoInput" type="text" maxlength="4" placeholder="e.g. LFPO" style="flex:1;height:30px;background-color:#1E293B;border:0;border-radius:6px;padding:0 10px;color:#FFFFFF;font-family:Consolas,monospace;font-size:13px;font-weight:700;outline:none;text-transform:uppercase;" />' +
                     '</div>' +
                     '<div id="ChangeArrQuickRow" style="display:flex;flex-wrap:wrap;margin-bottom:8px;"></div>' +
@@ -3425,25 +4847,41 @@ class GSXGateFinderPanel extends TemplateElement {
         let fd = this.currentData || {};
         let curArr = String((fd.arrival && fd.arrival.icao) || "").toUpperCase();
         let curDep = String((fd.departure && fd.departure.icao) || "").toUpperCase();
+        let curTargetIcao = isDep ? curDep : curArr;
         let rawAlts = Array.isArray(fd.simbrief_alternates) ? fd.simbrief_alternates.slice() : [];
         if (rawAlts.length === 0 && fd.simbrief_alternate) {
             rawAlts.push(String(fd.simbrief_alternate).toUpperCase());
         }
-        let sbSched = String(fd.simbrief_scheduled_arrival || "").toUpperCase();
+        let sbSchedArr = String(fd.simbrief_scheduled_arrival || "").toUpperCase();
+        let sbSchedDep = String(fd.simbrief_scheduled_departure || "").toUpperCase();
+        let applyLabel = isDep ? "Set Departure" : "Set Arrival";
 
         let hdrEl = modal.querySelector("#ChangeArrHeader");
         let subEl = modal.querySelector("#ChangeArrSub");
+        let lblEl = modal.querySelector("#ChangeArrIcaoLabel");
         let inpEl = modal.querySelector("#ChangeArrIcaoInput");
         let quickEl = modal.querySelector("#ChangeArrQuickRow");
         let statEl = modal.querySelector("#ChangeArrStatus");
         let btnApply = modal.querySelector("#BtnChangeArrApply");
         let btnCancel = modal.querySelector("#BtnChangeArrCancel");
 
-        if (hdrEl) hdrEl.style.color = cam.accent || "#38BDF8";
+        if (hdrEl) {
+            hdrEl.innerText = isDep ? "CHANGE DEPARTURE AIRPORT" : "CHANGE ARRIVAL AIRPORT";
+            hdrEl.style.color = cam.accent || "#38BDF8";
+        }
+        if (lblEl) {
+            lblEl.innerText = isDep ? "Departure ICAO:" : "Arrival ICAO:";
+        }
         if (subEl) {
-            subEl.innerText = curArr
-                ? ("Current arrival: " + curArr + ". Enter a new 4-letter ICAO or select an alternate below.")
-                : "Enter a 4-letter destination ICAO to compute arrival stand, active runway, and taxi chart.";
+            if (isDep) {
+                subEl.innerText = curDep
+                    ? ("Current departure: " + curDep + ". Enter a new 3 or 4-letter departure ICAO below.")
+                    : "Enter a 3 or 4-letter departure ICAO to compute stand assignment, active runway, and taxi chart.";
+            } else {
+                subEl.innerText = curArr
+                    ? ("Current arrival: " + curArr + ". Enter a new 4-letter ICAO or select an alternate below.")
+                    : "Enter a 4-letter destination ICAO to compute arrival stand, active runway, and taxi chart.";
+            }
         }
         if (statEl) {
             statEl.style.color = "#F87171";
@@ -3451,10 +4889,11 @@ class GSXGateFinderPanel extends TemplateElement {
         }
         if (inpEl) {
             inpEl.value = "";
+            inpEl.placeholder = isDep ? "e.g. LFPG" : "e.g. LFPO";
             inpEl.disabled = false;
         }
         if (btnApply) {
-            btnApply.innerText = "Set Arrival";
+            btnApply.innerText = applyLabel;
             btnApply.style.opacity = "1";
         }
 
@@ -3467,9 +4906,9 @@ class GSXGateFinderPanel extends TemplateElement {
                 }
                 return;
             }
-            if (clean === curArr && curArr) {
+            if (clean === curTargetIcao && curTargetIcao) {
                 modal.classList.add("hidden");
-                this.activePhase = "arrival";
+                this.activePhase = targetPhase;
                 this.manualPhaseOverride = true;
                 this.initialFitDone = false;
                 this.lastSidebarSig = "";
@@ -3484,15 +4923,16 @@ class GSXGateFinderPanel extends TemplateElement {
             }
             if (statEl) {
                 statEl.style.color = "#38BDF8";
-                statEl.innerText = "Computing arrival data for " + clean + "...";
+                statEl.innerText = "Computing " + targetPhase + " data for " + clean + "...";
             }
-            fetch(this.getApiBase() + "/api/set_arrival?icao=" + encodeURIComponent(clean))
+            let apiEndpoint = isDep ? "/api/set_departure" : "/api/set_arrival";
+            fetch(this.getApiBase() + apiEndpoint + "?icao=" + encodeURIComponent(clean))
                 .then(r => r.json().then(body => ({ ok: r.ok, body: body })))
                 .then(res => {
                     if (!res.ok || (res.body && res.body.error)) {
                         if (inpEl) inpEl.disabled = false;
                         if (btnApply) {
-                            btnApply.innerText = "Set Arrival";
+                            btnApply.innerText = applyLabel;
                             btnApply.style.opacity = "1";
                         }
                         if (statEl) {
@@ -3514,13 +4954,15 @@ class GSXGateFinderPanel extends TemplateElement {
                                 if (apt.chart_data) {
                                     this.rawCharts[apt.icao] = apt.chart_data;
                                     this.fastCharts[apt.icao] = this.compileFastChart(apt.chart_data);
+                                    if (!this.chartStandRevs) this.chartStandRevs = {};
+                                    this.chartStandRevs[apt.icao] = Number(apt.chart_data._stand_rev || 0);
                                 } else if (this.rawCharts[apt.icao]) {
                                     apt.chart_data = this.rawCharts[apt.icao];
                                 }
                             }
                         });
                         this.currentData = d;
-                        this.activePhase = "arrival";
+                        this.activePhase = targetPhase;
                         this.manualPhaseOverride = true;
                         this.initialFitDone = false;
                         this.lastSidebarSig = "";
@@ -3534,12 +4976,12 @@ class GSXGateFinderPanel extends TemplateElement {
                 .catch(() => {
                     if (inpEl) inpEl.disabled = false;
                     if (btnApply) {
-                        btnApply.innerText = "Set Arrival";
+                        btnApply.innerText = applyLabel;
                         btnApply.style.opacity = "1";
                     }
                     if (statEl) {
                         statEl.style.color = "#F87171";
-                        statEl.innerText = "Connection error while updating arrival airport.";
+                        statEl.innerText = "Connection error while updating " + targetPhase + " airport.";
                     }
                 });
         };
@@ -3548,25 +4990,32 @@ class GSXGateFinderPanel extends TemplateElement {
             quickEl.innerHTML = "";
             let quickItems = [];
             let seenCodes = {};
-            rawAlts.forEach((altEntry, idx) => {
-                let c = "";
-                let nm = "";
-                if (altEntry && typeof altEntry === "object") {
-                    c = String(altEntry.icao || "").toUpperCase().trim();
-                    nm = String(altEntry.name || "").trim();
-                } else {
-                    c = String(altEntry || "").toUpperCase().trim();
+            if (isDep) {
+                if (sbSchedDep && sbSchedDep.length >= 3 && sbSchedDep !== curDep && !seenCodes[sbSchedDep]) {
+                    seenCodes[sbSchedDep] = true;
+                    quickItems.push({ code: sbSchedDep, label: "Scheduled Departure: " + sbSchedDep, bg: "#334155" });
                 }
-                if (c && c.length >= 3 && c !== curArr && !seenCodes[c]) {
-                    seenCodes[c] = true;
-                    let baseLbl = (rawAlts.length === 1) ? ("SimBrief Alternate: " + c) : ("Alternate " + (idx + 1) + ": " + c);
-                    let fullLbl = (nm && nm.toUpperCase() !== c) ? (baseLbl + " (" + nm + ")") : baseLbl;
-                    if (fullLbl.length > 42) fullLbl = baseLbl;
-                    quickItems.push({ code: c, label: fullLbl, bg: cam.s2 || "#4E788E" });
+            } else {
+                rawAlts.forEach((altEntry, idx) => {
+                    let c = "";
+                    let nm = "";
+                    if (altEntry && typeof altEntry === "object") {
+                        c = String(altEntry.icao || "").toUpperCase().trim();
+                        nm = String(altEntry.name || "").trim();
+                    } else {
+                        c = String(altEntry || "").toUpperCase().trim();
+                    }
+                    if (c && c.length >= 3 && c !== curArr && !seenCodes[c]) {
+                        seenCodes[c] = true;
+                        let baseLbl = (rawAlts.length === 1) ? ("SimBrief Alternate: " + c) : ("Alternate " + (idx + 1) + ": " + c);
+                        let fullLbl = (nm && nm.toUpperCase() !== c) ? (baseLbl + " (" + nm + ")") : baseLbl;
+                        if (fullLbl.length > 42) fullLbl = baseLbl;
+                        quickItems.push({ code: c, label: fullLbl, bg: cam.s2 || "#4E788E" });
+                    }
+                });
+                if (sbSchedArr && sbSchedArr.length >= 3 && sbSchedArr !== curArr && !seenCodes[sbSchedArr]) {
+                    quickItems.push({ code: sbSchedArr, label: "Scheduled Arrival: " + sbSchedArr, bg: "#334155" });
                 }
-            });
-            if (sbSched && sbSched.length >= 3 && sbSched !== curArr && !seenCodes[sbSched]) {
-                quickItems.push({ code: sbSched, label: "Scheduled Arrival: " + sbSched, bg: "#334155" });
             }
             quickItems.forEach((item) => {
                 let qb = document.createElement("div");
@@ -4189,7 +5638,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 );
                 this.standHitboxes.push({
                     x0: bx0 - pad, y0: by0 - pad, x1: bx1 - pad, y1: by1 - pad,
-                    ref: st.ref, airlines: st.airlines, terminal: st.terminal || "", isAssigned: false, stylesMap: fast.airlineStyles
+                    ref: st.ref, displayLabel: st.displayLabel || st.disp, airlines: st.airlines, terminal: st.terminal || "", isAssigned: false, stylesMap: fast.airlineStyles
                 });
             }
         }
@@ -4380,10 +5829,27 @@ class GSXGateFinderPanel extends TemplateElement {
             };
 
             let selectedBadgeSet = {};
+            let unusedBadgeSet = {};
+            let unusedViaNorms = {};
+            if (isCustomTwyMode && Array.isArray(tr.unused_via)) {
+                let unusedIdxMapC = {};
+                (Array.isArray(tr.unused_via_indices) ? tr.unused_via_indices : []).forEach(uIdx => {
+                    unusedIdxMapC[Number(uIdx)] = true;
+                });
+                let usedNormsC = {};
+                customViaList.forEach((cn, idxC) => {
+                    if (!unusedIdxMapC[idxC]) usedNormsC[cn] = true;
+                });
+                tr.unused_via.forEach(uRef => {
+                    let uN = String(uRef || "").replace(/[\s_\-]+/g, "").toUpperCase();
+                    if (uN && !usedNormsC[uN]) unusedViaNorms[uN] = true;
+                });
+            }
             if (isCustomTwyMode && customViaList.length > 0) {
                 let uniqReq = Array.from(new Set(customViaList));
                 for (let rIdx = 0; rIdx < uniqReq.length; rIdx++) {
                     let reqN = uniqReq[rIdx];
+                    let isUnusedRef = Boolean(unusedViaNorms[reqN]);
                     let cands = [];
                     for (let bIdx = 0; bIdx < visTwyBadges.length; bIdx++) {
                         let bItem = visTwyBadges[bIdx];
@@ -4393,11 +5859,12 @@ class GSXGateFinderPanel extends TemplateElement {
                     }
                     if (cands.length === 0) continue;
                     let onRoute = cands.filter(c => c.d <= 13.0 * uiSc);
-                    if (onRoute.length > 0) {
+                    if (onRoute.length > 0 && !isUnusedRef) {
                         onRoute.forEach(c => { selectedBadgeSet[c.idx] = true; });
                     } else {
                         cands.sort((a, b) => a.d - b.d);
                         selectedBadgeSet[cands[0].idx] = true;
+                        if (isUnusedRef) unusedBadgeSet[cands[0].idx] = true;
                     }
                 }
             }
@@ -4408,7 +5875,12 @@ class GSXGateFinderPanel extends TemplateElement {
                 let mx = bItem.mx, my = bItem.my;
                 let rw = Math.round(lbl.halfW * uiSc);
                 let isSelTwy = Boolean(selectedBadgeSet[bIdx]);
-                if (isSelTwy) {
+                let isUnusedTwy = Boolean(unusedBadgeSet[bIdx]);
+                if (isSelTwy && isUnusedTwy) {
+                    ctx.fillStyle = "#B45309";
+                    ctx.fillRect(mx - rw - 1, my - hBox - 1, (rw + 1) * 2, (hBox + 1) * 2);
+                    ctx.fillStyle = "#FEF3C7";
+                } else if (isSelTwy) {
                     ctx.fillStyle = "#10B981";
                     ctx.fillRect(mx - rw - 1, my - hBox - 1, (rw + 1) * 2, (hBox + 1) * 2);
                     ctx.strokeStyle = "#A7F3D0";
@@ -4592,8 +6064,11 @@ class GSXGateFinderPanel extends TemplateElement {
 
         // 8. Assigned Gate Marker (Highlighted Lido AMM Directional Stand Tag + Airline Icon in front of tip)
         if (gxPin !== null && gyPin !== null) {
-            let gateLbl = String(apt.gate || "GATE");
-            let gDisp = gateLbl.replace(/^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*/i, "").replace(/\s+/g, "").toUpperCase() || gateLbl;
+            let gateLbl = String(apt.gate_display || apt.gate || "GATE");
+            let gateActionRef = String(apt.msfs_stand || apt.gate || "GATE");
+            let gDisp = (gateLbl.indexOf("(") !== -1)
+                ? gateLbl
+                : (gateLbl.replace(/^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*/i, "").replace(/\s+/g, "").toUpperCase() || gateLbl);
             let gHdg = apt.heading;
             let heroAl = String(apt.airline_code || "").trim().toUpperCase();
             if (!heroAl && this.currentData && this.currentData.airline) {
@@ -4625,7 +6100,7 @@ class GSXGateFinderPanel extends TemplateElement {
             );
             this.standHitboxes.push({
                 x0: gx0 - pad, y0: gy0 - pad, x1: gx1 - pad, y1: gy1 - pad,
-                ref: gateLbl, airlines: heroAls, terminal: heroTerm, isAssigned: true, stylesMap: fast.airlineStyles
+                ref: gateActionRef, displayLabel: gateLbl, airlines: heroAls, terminal: heroTerm, isAssigned: true, stylesMap: fast.airlineStyles
             });
         }
 

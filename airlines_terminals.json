@@ -3071,5 +3071,91 @@
                 "Terminal 1 (Concourse D)"
             ]
         }
+    },
+    "GMME": {
+        "mapping": {
+            "Terminal 1": [
+                "Gate C",
+                "Gate J",
+                "Stand C",
+                "Stand J"
+            ],
+            "Terminal 2 (Commercial Apron)": [
+                "Gate E",
+                "Stand E"
+            ]
+        },
+        "rules": {
+            "RAM": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "RXP": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "MAC": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "AFR": [
+                "Terminal 1"
+            ],
+            "TVF": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "RYR": [
+                "Terminal 2 (Commercial Apron)",
+                "Terminal 1"
+            ],
+            "RUK": [
+                "Terminal 2 (Commercial Apron)",
+                "Terminal 1"
+            ],
+            "EZY": [
+                "Terminal 2 (Commercial Apron)",
+                "Terminal 1"
+            ],
+            "EJU": [
+                "Terminal 2 (Commercial Apron)",
+                "Terminal 1"
+            ],
+            "EZS": [
+                "Terminal 2 (Commercial Apron)",
+                "Terminal 1"
+            ],
+            "TUI": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "TBJ": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "IBE": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "AEA": [
+                "Terminal 1"
+            ],
+            "BEL": [
+                "Terminal 1",
+                "Terminal 2 (Commercial Apron)"
+            ],
+            "QTR": [
+                "Terminal 1"
+            ],
+            "UAE": [
+                "Terminal 1"
+            ],
+            "ETD": [
+                "Terminal 1"
+            ],
+            "SVA": [
+                "Terminal 1"
+            ]
+        }
     }
 }

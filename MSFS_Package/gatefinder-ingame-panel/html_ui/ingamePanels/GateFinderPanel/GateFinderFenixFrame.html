@@ -3,8 +3,8 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>GateFinder V2.1.0 - MSFS 2024 EFB</title>
-    <link rel="stylesheet" href="GateFinderPanel.css?v=210" />
+    <title>GateFinder V2.1.5 - MSFS 2024 EFB</title>
+    <link rel="stylesheet" href="GateFinderPanel.css?v=223" />
     <style>
         html, body {
             margin: 0;
@@ -205,19 +205,13 @@
             box-sizing: border-box !important;
             text-align: center !important;
         }
+        body.efb-native gsx-gatefinder-panel .left-sidebar {
+            scrollbar-width: none !important;
+        }
         body.efb-native gsx-gatefinder-panel .left-sidebar::-webkit-scrollbar {
-            width: 6px;
-        }
-        body.efb-native gsx-gatefinder-panel .left-sidebar::-webkit-scrollbar-track {
-            background: rgba(15, 23, 42, 0.45);
-            border-radius: 3px;
-        }
-        body.efb-native gsx-gatefinder-panel .left-sidebar::-webkit-scrollbar-thumb {
-            background: #475569;
-            border-radius: 3px;
-        }
-        body.efb-native gsx-gatefinder-panel .left-sidebar::-webkit-scrollbar-thumb:hover {
-            background: #38BDF8;
+            width: 0px !important;
+            height: 0px !important;
+            display: none !important;
         }
 
         body.efb-native gsx-gatefinder-panel .sidebar-splitter {
@@ -231,20 +225,18 @@
             z-index: 30 !important;
         }
         body.efb-native gsx-gatefinder-panel .sidebar-splitter-grip {
-            width: 4px !important;
-            height: 64px !important;
-            border-radius: 2px !important;
-            background-color: #334155 !important;
-            transition: background-color 0.15s ease !important;
-        }
-        body.efb-native gsx-gatefinder-panel .sidebar-splitter:hover .sidebar-splitter-grip,
-        body.efb-native gsx-gatefinder-panel .sidebar-splitter.dragging .sidebar-splitter-grip {
-            background-color: #38BDF8 !important;
-            box-shadow: 0 0 8px rgba(56, 189, 248, 0.6) !important;
+            display: none !important;
         }
 
-        body.efb-native.sidebar-collapsed gsx-gatefinder-panel .left-sidebar,
+        body.efb-native.sidebar-collapsed gsx-gatefinder-panel .left-sidebar {
+            display: none !important;
+        }
         body.efb-native.sidebar-collapsed gsx-gatefinder-panel .sidebar-splitter {
+            display: flex !important;
+            width: 24px !important;
+            cursor: default !important;
+        }
+        body.efb-native.sidebar-collapsed gsx-gatefinder-panel .sidebar-splitter-grip {
             display: none !important;
         }
 
@@ -492,12 +484,19 @@
             padding: 38px 14px !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel .sidebar-splitter {
-            width: 18px !important;
+            width: 22px !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel .sidebar-splitter-grip {
-            width: 6px !important;
-            height: 96px !important;
-            border-radius: 3px !important;
+            display: none !important;
+        }
+        body.efb-native.efb-fenix gsx-gatefinder-panel .sidebar-toggle-handle {
+            width: 30px !important;
+            height: 76px !important;
+        }
+        body.efb-native.efb-fenix gsx-gatefinder-panel .map-collapsed-apt-title {
+            font-size: 21px !important;
+            margin-left: 14px !important;
+            max-width: 560px !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel .apt-hero-title {
             font-size: 26px !important;
@@ -563,22 +562,30 @@
             padding: 8px 0 !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel .chart-top-bar {
-            min-height: 56px !important;
-            height: 56px !important;
-            padding: 6px 16px !important;
+            position: relative !important;
+            z-index: 65 !important;
+            pointer-events: auto !important;
+            min-height: 62px !important;
+            height: 62px !important;
+            padding: 8px 16px !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel #sc_val {
             font-size: 20px !important;
             font-weight: 800 !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel .chart-btn {
-            min-width: 48px !important;
-            min-height: 38px !important;
-            height: 38px !important;
-            padding: 0 16px !important;
-            font-size: 18px !important;
-            margin-left: 8px !important;
-            border-radius: 7px !important;
+            position: relative !important;
+            z-index: 67 !important;
+            pointer-events: auto !important;
+            touch-action: manipulation !important;
+            -webkit-user-select: none !important;
+            min-width: 54px !important;
+            min-height: 46px !important;
+            height: 46px !important;
+            padding: 0 20px !important;
+            font-size: 18.5px !important;
+            margin-left: 9px !important;
+            border-radius: 8px !important;
         }
         body.efb-native.efb-fenix gsx-gatefinder-panel .chart-footer-hint {
             font-size: 14px !important;
@@ -594,11 +601,11 @@
             window.GF_STAND_TAG_SCALE = 1.45;
         }
     </script>
-    <script type="text/javascript" src="GateFinderPanel.js?v=210"></script>
+    <script type="text/javascript" src="GateFinderPanel.js?v=223"></script>
 </head>
 <body class="border-box color-white efb-native">
     <gsx-gatefinder-panel>
-        <ingame-ui id="GSX_GateFinder" panel-id="PANEL_GATEFINDER" title="GATEFINDER V2.1.0">
+        <ingame-ui id="GSX_GateFinder" panel-id="PANEL_GATEFINDER" title="GATEFINDER V2.1.5">
             <div id="MainDisplay">
                 <div id="StatusMessage" class="status-message-box">
                     <h2 id="StatusTitle" class="status-title">GateFinder is not running</h2>
@@ -701,22 +708,74 @@
                 }, 60);
             }
 
+            function bindReliableEfbBtn(el, handler) {
+                if (!el || el._gfEfbBound) return;
+                el._gfEfbBound = true;
+                let lastDownTs = 0;
+                let handled = false;
+                el.addEventListener("pointerdown", function(e) {
+                    if (e.button === undefined || e.button === 0 || e.pointerType === "touch") {
+                        lastDownTs = Date.now();
+                        handled = true;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handler(e);
+                    }
+                });
+                el.addEventListener("mousedown", function(e) {
+                    if (e.button === 0) {
+                        if (Date.now() - lastDownTs < 150) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            return;
+                        }
+                        handled = true;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handler(e);
+                    }
+                });
+                el.addEventListener("click", function(e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (handled) {
+                        handled = false;
+                        return;
+                    }
+                    handler(e);
+                });
+            }
+
             function triggerSimbriefImport(btnEl, defaultLabel) {
-                if (!btnEl) return;
+                if (!btnEl || btnEl.getAttribute("data-busy") === "1") return;
+                btnEl.setAttribute("data-busy", "1");
                 btnEl.style.opacity = "0.6";
                 btnEl.innerText = "Importing...";
-                fetch("http://127.0.0.1:8420/api/simbrief")
+                let panel = document.querySelector("gsx-gatefinder-panel");
+                let apiBase = (panel && typeof panel.getApiBase === "function") ? panel.getApiBase() : "http://127.0.0.1:8420";
+                fetch(apiBase + "/api/simbrief?t=" + Date.now(), { cache: "no-store" })
                     .then(function(r) { return r.json(); })
                     .then(function(res) {
+                        btnEl.removeAttribute("data-busy");
                         btnEl.style.opacity = "1.0";
                         btnEl.innerText = (res && !res.error) ? "Imported" : "No ID/OFP";
-                        let panel = document.querySelector("gsx-gatefinder-panel");
-                        if (panel && panel.fetchCurrentData) panel.fetchCurrentData();
+                        let p = document.querySelector("gsx-gatefinder-panel");
+                        if (p) {
+                            if (res && !res.error && typeof p.ingestFlightData === "function") {
+                                p.ingestFlightData(res, true);
+                            }
+                            if (typeof p.fetchCurrentData === "function") {
+                                p.fetchCurrentData(true);
+                            }
+                        }
                         setTimeout(function() { btnEl.innerText = defaultLabel; }, 1600);
                     })
                     .catch(function() {
+                        btnEl.removeAttribute("data-busy");
                         btnEl.style.opacity = "1.0";
                         btnEl.innerText = defaultLabel;
+                        let p = document.querySelector("gsx-gatefinder-panel");
+                        if (p && typeof p.fetchCurrentData === "function") p.fetchCurrentData(true);
                     });
             }
 
@@ -725,30 +784,27 @@
 
                 let toggleBtn = document.getElementById("BtnToggleSidebar");
                 if (toggleBtn) {
-                    toggleBtn.addEventListener("click", function() {
-                        let collapsed = document.body.classList.toggle("sidebar-collapsed");
-                        toggleBtn.classList.toggle("active", collapsed);
-                        toggleBtn.innerText = collapsed ? "Show Info" : "Full Map";
-                        setTimeout(function() {
-                            let panel = document.querySelector("gsx-gatefinder-panel");
-                            if (panel && panel.updateCanvasMetrics) {
-                                panel.updateCanvasMetrics();
-                                panel.lastBaseKey = "";
-                                panel.drawChart();
-                            }
-                        }, 60);
+                    bindReliableEfbBtn(toggleBtn, function() {
+                        let panel = document.querySelector("gsx-gatefinder-panel");
+                        if (panel && typeof panel.toggleSidebarCollapsed === "function") {
+                            panel.toggleSidebarCollapsed();
+                        } else {
+                            let collapsed = document.body.classList.toggle("sidebar-collapsed");
+                            toggleBtn.classList.toggle("active", collapsed);
+                            toggleBtn.innerText = collapsed ? "Show Info" : "Full Map";
+                        }
                     });
                 }
 
                 let sbBtn = document.getElementById("WebImportBtn");
                 if (sbBtn) {
-                    sbBtn.addEventListener("click", function() {
+                    bindReliableEfbBtn(sbBtn, function() {
                         triggerSimbriefImport(sbBtn, "SimBrief");
                     });
                 }
                 let stBtn = document.getElementById("BtnStatusImport");
                 if (stBtn) {
-                    stBtn.addEventListener("click", function() {
+                    bindReliableEfbBtn(stBtn, function() {
                         triggerSimbriefImport(stBtn, "Import SimBrief");
                     });
                 }

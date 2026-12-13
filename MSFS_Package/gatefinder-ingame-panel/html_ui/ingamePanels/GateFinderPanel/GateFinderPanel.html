@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8" />
     <link rel="stylesheet" href="/SCSS/common.css" />
-    <link rel="stylesheet" href="GateFinderPanel.css?v=210" />
+    <link rel="stylesheet" href="GateFinderPanel.css?v=223" />
 
     <script type="text/javascript" src="/JS/coherent.js"></script>
     <script type="text/javascript" src="/JS/common.js"></script>
@@ -18,11 +18,11 @@
     <link rel="import" href="/templates/ingameUi/ingameUi.html" />
     <link rel="import" href="/templates/ingameUiHeader/ingameUiHeader.html" />
     <link rel="import" href="/templates/NewListButton/NewListButton.html" />
-    <script type="text/javascript" src="GateFinderPanel.js?v=210"></script>
+    <script type="text/javascript" src="GateFinderPanel.js?v=223"></script>
 </head>
 <body class="border-box color-white">
     <gsx-gatefinder-panel>
-        <ingame-ui id="GSX_GateFinder" panel-id="PANEL_GATEFINDER" title="GATEFINDER V2.1.0" class="ingameUiFrame panelInvisible" content-fit="true" resize="both" min-width="520" min-height="400">
+        <ingame-ui id="GSX_GateFinder" panel-id="PANEL_GATEFINDER" title="GATEFINDER V2.1.5" class="ingameUiFrame panelInvisible" content-fit="true" resize="both" min-width="520" min-height="400">
             <div id="MainDisplay">
                 <div id="StatusMessage" class="status-message-box">
                     <h2 id="StatusTitle" class="status-title">GateFinder is not running</h2>
@@ -39,6 +39,11 @@
                                 <span id="cs_val" class="pill-badge hidden"></span>
                                 <span id="reg_val" class="pill-badge hidden"></span>
                                 <span id="ac_val" class="pill-badge"></span>
+                            </div>
+                            <div id="PanelUiScaleControls" class="panel-scale-controls" title="Adjust In-Game Panel / VR text size">
+                                <div id="BtnUiScaleDown" class="panel-scale-btn" title="Decrease UI text size">A-</div>
+                                <div id="BtnUiScaleReset" class="panel-scale-pct" title="Reset UI text size to 100%">100%</div>
+                                <div id="BtnUiScaleUp" class="panel-scale-btn" title="Increase UI text size">A+</div>
                             </div>
                         </div>
                         <div class="phase-tabs-row">

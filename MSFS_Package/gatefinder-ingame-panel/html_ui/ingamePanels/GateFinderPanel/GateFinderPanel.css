@@ -110,6 +110,66 @@ ingame-ui#GSX_GateFinder {
     box-sizing: border-box;
 }
 
+.panel-scale-controls {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    margin-left: 12px;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.panel-scale-btn,
+.panel-scale-pct {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 34px;
+    height: 34px;
+    background-color: #2B303B;
+    color: #E2E8F0;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    box-sizing: border-box;
+    white-space: nowrap;
+    touch-action: manipulation;
+}
+
+#BtnUiScaleReset,
+#BtnUiScaleUp {
+    margin-left: 6px;
+}
+
+.panel-scale-btn {
+    min-width: 36px;
+    padding: 0 10px;
+}
+
+.panel-scale-pct {
+    min-width: 52px;
+    padding: 0 10px;
+    color: #94A3B8;
+}
+
+.panel-scale-pct.scaled {
+    color: #38BDF8;
+    border-color: rgba(56, 189, 248, 0.55);
+}
+
+.panel-scale-btn:hover,
+.panel-scale-pct:hover {
+    background-color: #383E4C;
+    color: #FFFFFF;
+}
+
+.panel-scale-btn.disabled {
+    opacity: 0.42;
+    cursor: default;
+}
+
 .phase-tabs-row {
     display: flex;
     flex-direction: row;
@@ -185,6 +245,13 @@ ingame-ui#GSX_GateFinder {
     min-height: 0;
     box-sizing: border-box;
     overflow-y: auto;
+    scrollbar-width: none;
+}
+
+.left-sidebar::-webkit-scrollbar {
+    width: 0px;
+    height: 0px;
+    display: none;
 }
 
 .efb-card {
@@ -408,6 +475,95 @@ ingame-ui#GSX_GateFinder {
     margin-left: 6px;
 }
 
+.sidebar-splitter {
+    position: relative;
+    width: 14px;
+    flex-shrink: 0;
+    cursor: ew-resize;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    -webkit-user-select: none;
+    z-index: 35;
+}
+
+.sidebar-splitter-grip {
+    display: none !important;
+}
+
+.sidebar-toggle-handle {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 18px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    z-index: 42;
+    pointer-events: auto;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    background: transparent;
+    border: none;
+}
+
+.sidebar-toggle-handle svg {
+    display: block;
+    pointer-events: none;
+}
+
+.sidebar-toggle-handle polygon {
+    fill: #64748B;
+    transition: fill 0.12s ease;
+}
+
+.sidebar-toggle-handle:hover polygon {
+    fill: #CBD5E1;
+}
+
+gsx-gatefinder-panel.sidebar-collapsed .left-sidebar,
+body.sidebar-collapsed gsx-gatefinder-panel .left-sidebar {
+    display: none !important;
+}
+
+gsx-gatefinder-panel.sidebar-collapsed .sidebar-splitter,
+body.sidebar-collapsed gsx-gatefinder-panel .sidebar-splitter {
+    display: flex !important;
+    width: 16px !important;
+    cursor: default !important;
+}
+
+gsx-gatefinder-panel.sidebar-collapsed .sidebar-splitter-grip,
+body.sidebar-collapsed gsx-gatefinder-panel .sidebar-splitter-grip {
+    display: none !important;
+}
+
+.map-collapsed-apt-title {
+    display: none;
+    align-items: center;
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 800;
+    margin-left: 10px;
+    padding: 0 8px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 380px;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+gsx-gatefinder-panel.sidebar-collapsed .map-collapsed-apt-title,
+body.sidebar-collapsed gsx-gatefinder-panel .map-collapsed-apt-title {
+    display: inline-flex;
+}
+
 .right-chart-pane {
     flex: 1 1 auto;
     display: flex;
@@ -420,6 +576,9 @@ ingame-ui#GSX_GateFinder {
 }
 
 .chart-top-bar {
+    position: relative;
+    z-index: 65;
+    pointer-events: auto;
     min-height: 46px;
     background-color: #1B1E24;
     display: flex;
@@ -432,6 +591,8 @@ ingame-ui#GSX_GateFinder {
 .chart-top-left {
     display: flex;
     align-items: center;
+    min-width: 0;
+    overflow: hidden;
 }
 
 .sc-status-pill {
@@ -445,14 +606,23 @@ ingame-ui#GSX_GateFinder {
     padding: 0 14px;
     border-radius: 7px;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .chart-toolbar {
+    position: relative;
+    z-index: 66;
+    pointer-events: auto;
     display: flex;
     align-items: center;
+    flex-shrink: 0;
 }
 
 .chart-btn {
+    position: relative;
+    z-index: 67;
+    pointer-events: auto;
+    touch-action: manipulation;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -467,6 +637,7 @@ ingame-ui#GSX_GateFinder {
     font-weight: bold;
     cursor: pointer;
     user-select: none;
+    -webkit-user-select: none;
     white-space: nowrap;
     margin-left: 6px;
 }
@@ -482,6 +653,7 @@ ingame-ui#GSX_GateFinder {
 .chart-wrapper {
     flex: 1 1 auto;
     position: relative;
+    z-index: 1;
     width: calc(100% - 12px);
     height: 100%;
     min-height: 0;
@@ -646,4 +818,8 @@ ingame-ui#GSX_GateFinder {
 
 #BtnAtcModalKeep, #BtnLiveStandKeep {
     margin-right: 8px;
+}
+
+.gsx-prof-btn:hover {
+    filter: brightness(1.12);
 }

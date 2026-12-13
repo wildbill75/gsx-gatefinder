@@ -1,16 +1,16 @@
 {
   "dependencies": [],
   "content_type": "UI",
-  "title": "GateFinder V2.1.0",
+  "title": "GateFinder V2.1.5",
   "manufacturer": "Sidestick Priority",
   "creator": "Sidestick Priority",
-  "package_version": "2.1.0",
+  "package_version": "2.1.5",
   "minimum_game_version": "1.0.0",
   "release_notes": {
     "neutral": {
-      "LastUpdate": "GateFinder V2.1.0 MSFS Panel Release",
+      "LastUpdate": "GateFinder V2.1.5 MSFS Panel Release",
       "OlderHistory": ""
     }
   },
-  "total_package_size": "00000000000000401838"
+  "total_package_size": "00000000000000484819"
 }

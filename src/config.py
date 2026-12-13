@@ -146,6 +146,8 @@ class Config:
             "hibernate_map_in_flight": True,
             "exclude_cargo": False,
             "exclude_ga_ramp": False,
+            "force_cargo_mode": False,
+            "cargo_va_prefixes": "",
             "show_wingspan": True,
             "auto_clear_ai": True,
             "mars_overlap_protection": True,

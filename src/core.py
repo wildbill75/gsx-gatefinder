@@ -134,7 +134,7 @@ class GateFinderApp(ctk.CTk):
             "EHAM": "Amsterdam Schiphol", "LEBL": "Barcelona El Prat", "LEMD": "Madrid Barajas"
         }
         self.airline_names = {
-            "AFR": "Air France", "EZY": "easyJet", "UAL": "United Airlines",
+            "AFR": "Air France", "AFL": "Aeroflot", "EZY": "easyJet", "UAL": "United Airlines",
             "DAL": "Delta Air Lines", "DLH": "Lufthansa", "BAW": "British Airways"
         }
         

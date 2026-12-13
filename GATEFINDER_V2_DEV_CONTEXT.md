@@ -1,4 +1,4 @@
-# GateFinder — Référentiel Complet de Développement & d'Architecture (V2.0.0 → V2.1.0)
+# GateFinder — Référentiel Complet de Développement & d'Architecture (V2.0.0 → V2.1.3)
 
 > **Usage prévu de ce document :** Ce fichier sert de **base de connaissances exhaustive (System Context)** à fournir à **Gemini** afin qu'il dispose de 100 % de l'historique fonctionnel, de l'architecture du code, des API internes, des conventions UI/UX et des contraintes techniques de **GateFinder** pour rédiger des prompts chirurgicaux destinés à l'agent de code (**Antigravity**).
 
@@ -7,12 +7,12 @@
 ## 1. Identité du Projet & Écosystème d'Exécution
 
 - **Nom :** GateFinder (édité par *Sidestick Priority* — dépôt GitHub : `wildbill75/gsx-gatefinder`)
-- **Version actuelle en production :** `V2.1.0` (`V2.0.9` publiée sur `flightsim.to` ; `V2.0.6+` distribuées automatiquement via l'Auto-Updater GitHub intégré).
+- **Version actuelle en production :** `V2.1.3` (distribuée manuellement sur `flightsim.to` ; Auto-Updater GitHub désactivé temporairement via `ENABLE_GITHUB_AUTO_UPDATER = False`).
 - **Simulateurs cibles :** Microsoft Flight Simulator 2020 & Microsoft Flight Simulator 2024 (Store & Steam, 2D & VR).
 - **Rôle :** Compagnon tout-en-un d'assignation intelligente de portes/postes de stationnement, de cartographie vectorielle sol type Lido (Moving Map), de routage taxiway A* temps réel, et de synchronisation bidirectionnelle **SimBrief + GSX Pro + BeyondATC + SayIntentions.AI + VATSIM/IVAO + SimConnect**.
 - **5 Surfaces d'Affichage Synchronisées en Temps Réel** (alimentées par le même moteur Python local sur le port HTTP `8420`) :
   1. **Application Desktop Windows (`GateFinder.exe`)** : CustomTkinter + Canvas vectoriel GDI haute performance (`src/gui.py`), icône System Tray (`pystray`), support 4K / High-DPI (200 %–250 %+).
-  2. **MSFS In-Game Toolbar Panel (`GATEFINDER V2.1.0`)** : Panneau barre d'outils natif MSFS 2020 & 2024 (2D et VR) via CoherentGT (`GateFinderPanel.html` + `GateFinderPanel.js`).
+  2. **MSFS In-Game Toolbar Panel (`GATEFINDER V2.1.3`)** : Panneau barre d'outils natif MSFS 2020 & 2024 (2D et VR) via CoherentGT (`GateFinderPanel.html` + `GateFinderPanel.js`).
   3. **Application Native Tablette EFB MSFS 2024** : App dédiée intégrée directement dans l'EFB natif de MSFS 2024 (`GateFinderEfbApp.js` → `GateFinderEfbFrame.html`).
   4. **Application Native Cockpit EFB Fenix A320 Series (`A319` / `A320` / `A321`)** : App intégrée sur l'écran d'accueil des tablettes Captain et First Officer du Fenix (`EfbHost_Captain.html`, `EfbHost_FO.html` → `GateFinderFenixFrame.html`).
   5. **Web EFB Externe (iPad / Tablette Android / Smartphone)** : Accessible en Wi-Fi local via QR code (`http://<LAN_IP>:8420/` avec modes adaptatifs `Phone`, `Tablet`, `PC`).

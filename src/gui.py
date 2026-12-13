@@ -2,9 +2,11 @@ import customtkinter as ctk
 from tkinter import messagebox
 from config import Config, find_sayintentions_api_key
 from autostart import AutoStartManager
+import json
 import os
 import re
 import sys
+import threading
 import time
 import tkinter
 import tkinter as tk
@@ -13,6 +15,9 @@ import math
 # Configuration du thème moderne et chic
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
+
+# Temporarily disabled in V2.1.5 so users update manually via Flightsim.to (flip to True to re-enable)
+ENABLE_GITHUB_AUTO_UPDATER = False
 
 
 def _clean_terminal_label(raw_term):
@@ -502,6 +507,24 @@ class SettingsView(ctk.CTkFrame):
         self._chk_widgets.append(chk_cargo)
         Tooltip(chk_cargo, "Always assign a Cargo / Freighter ramp even when flying a passenger aircraft.")
 
+        lbl_cargo_va = ctk.CTkLabel(c1, text="Cargo VA ICAO Prefixes:", font=ctk.CTkFont(size=13, weight="bold"), text_color="#E2E8F0")
+        lbl_cargo_va.grid(row=2, column=0, sticky="w", pady=(3, 1))
+        Tooltip(lbl_cargo_va, "Optional comma-separated callsign prefixes for Cargo Virtual Airlines (e.g. CGO, VFC, BXC) to auto-detect cargo flights.")
+
+        c1_va_frame = ctk.CTkFrame(c1, fg_color="transparent")
+        c1_va_frame.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=(3, 1))
+
+        self.cargo_va_prefixes_entry = ctk.CTkEntry(
+            c1_va_frame, width=220, height=26, corner_radius=6,
+            border_width=0, fg_color="#2B303B", text_color="#FFFFFF",
+            placeholder_text="e.g. CGO, VFC, BXC (optional)"
+        )
+        self.cargo_va_prefixes_entry.pack(side="left")
+        saved_cargo_va = str(self.config.settings.get("cargo_va_prefixes") or "").strip()
+        if saved_cargo_va:
+            self.cargo_va_prefixes_entry.insert(0, saved_cargo_va)
+        Tooltip(self.cargo_va_prefixes_entry, "Optional comma-separated callsign prefixes for Cargo Virtual Airlines (e.g. CGO, VFC, BXC) to auto-detect cargo flights.")
+
         # ==================================================================
         # CARD 2: ATC, GSX PRO & ONLINE TRAFFIC
         # ==================================================================
@@ -592,6 +615,84 @@ class SettingsView(ctk.CTkFrame):
         if saved_si_key:
             self.si_api_key_entry.insert(0, saved_si_key)
         Tooltip(self.si_api_key_entry, "Automatically detected from your local SayIntentions.AI installation (%LOCALAPPDATA%\\SayIntentionsAI\\flight.json). You may also edit it manually.")
+
+        # Row 2: Automatic GSX Profile Generator (Batch for Default Airports)
+        lbl_gsx_gen = ctk.CTkLabel(c2, text="GSX Profile Generator:", font=ctk.CTkFont(size=13, weight="bold"), text_color="#E2E8F0")
+        lbl_gsx_gen.grid(row=2, column=0, sticky="w", pady=(6, 1))
+        Tooltip(lbl_gsx_gen, "Generates paired gatefinder_<ICAO>.ini and gatefinder_<ICAO>.py profiles for default airports. Strictly skips any airport that already has a custom .ini or .py profile.")
+
+        gsx_batch_col = ctk.CTkFrame(c2, fg_color="transparent")
+        gsx_batch_col.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=(6, 1))
+
+        gsx_batch_row = ctk.CTkFrame(gsx_batch_col, fg_color="transparent")
+        gsx_batch_row.pack(fill="x", anchor="w")
+
+        self.btn_batch_gsx = ctk.CTkButton(
+            gsx_batch_row,
+            text="Batch Generate Default GSX Profiles",
+            width=235,
+            height=26,
+            corner_radius=6,
+            fg_color="#578DA8",
+            hover_color="#4A6C7D",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self.start_batch_gsx_profiles
+        )
+        self.btn_batch_gsx.pack(side="left")
+        self._primary_btns.append(self.btn_batch_gsx)
+        Tooltip(self.btn_batch_gsx, "Generates realistic gatefinder_<ICAO>.ini and .py profiles across standard default airports while skipping Asobo/Microsoft handcrafted airports and existing custom profiles.")
+
+        self.btn_clear_gf_gsx = ctk.CTkButton(
+            gsx_batch_row,
+            text="Clear All GF GSX Profiles",
+            width=176,
+            height=26,
+            corner_radius=6,
+            fg_color="#374151",
+            hover_color="#4B5563",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self.clear_all_gatefinder_gsx_profiles_ui
+        )
+        self.btn_clear_gf_gsx.pack(side="left", padx=(8, 0))
+        Tooltip(self.btn_clear_gf_gsx, "Deletes only gatefinder_*.ini and gatefinder_*.py files in your GSX MSFS folder. Leaves all third-party profiles and _GateFinder_Backup untouched.")
+
+        self.btn_batch_gsx_cancel = ctk.CTkButton(
+            gsx_batch_row,
+            text="Cancel",
+            width=66,
+            height=26,
+            corner_radius=6,
+            fg_color="#374151",
+            hover_color="#4B5563",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self.cancel_batch_gsx_profiles
+        )
+
+        self.batch_gsx_progress = ctk.CTkProgressBar(
+            gsx_batch_col,
+            width=419,
+            height=6,
+            corner_radius=3,
+            fg_color="#2B303B",
+            progress_color="#578DA8"
+        )
+        self.batch_gsx_progress.set(0.0)
+
+        self.lbl_batch_gsx_status = ctk.CTkLabel(
+            gsx_batch_col,
+            text="Skips Asobo/Microsoft handcrafted airports and existing third-party .ini/.py profiles.",
+            font=ctk.CTkFont(size=11),
+            text_color="#94A3B8",
+            anchor="w"
+        )
+        self.lbl_batch_gsx_status.pack(anchor="w", pady=(3, 0))
+        self.after(150, self._poll_batch_gsx_progress)
 
         # ==================================================================
         # CARD 3: PERFORMANCE & SYSTEM
@@ -1052,7 +1153,7 @@ class SettingsView(ctk.CTkFrame):
         c_legal.pack_forget()
 
         # Bind live auto-save on text entries
-        for entry_w in (self.simbrief_entry, self.si_api_key_entry, self.gsx_entry, self.community2020_entry, self.community2024_entry):
+        for entry_w in (self.simbrief_entry, self.cargo_va_prefixes_entry, self.si_api_key_entry, self.gsx_entry, self.community2020_entry, self.community2024_entry):
             entry_w.bind("<FocusOut>", lambda e: self.save_settings_silent(), add="+")
             entry_w.bind("<Return>", lambda e: self.save_settings_silent(), add="+")
             entry_w.bind("<KeyRelease>", lambda e: self.save_settings_silent(), add="+")
@@ -1213,6 +1314,89 @@ class SettingsView(ctk.CTkFrame):
                     )
                     if hasattr(self, "lbl_fenix_efb_status"):
                         self.lbl_fenix_efb_status.configure(text="○ Not Installed", text_color="#94A3B8")
+        except Exception:
+            pass
+
+    def start_batch_gsx_profiles(self):
+        if not self.backend or not hasattr(self.backend, "start_batch_generate_gsx_profiles"):
+            return
+        self.save_settings_silent()
+        st = self.backend.start_batch_generate_gsx_profiles()
+        self._apply_batch_gsx_ui_state(st)
+        self.after(200, self._poll_batch_gsx_progress)
+
+    def cancel_batch_gsx_profiles(self):
+        if not self.backend or not hasattr(self.backend, "cancel_batch_gsx_generation"):
+            return
+        st = self.backend.cancel_batch_gsx_generation()
+        self._apply_batch_gsx_ui_state(st)
+
+    def clear_all_gatefinder_gsx_profiles_ui(self):
+        if not self.backend or not hasattr(self.backend, "clear_all_gatefinder_gsx_profiles"):
+            return
+        ans = messagebox.askyesno(
+            "Clear All GateFinder GSX Profiles?",
+            "This will delete all gatefinder_*.ini and gatefinder_*.py files from your GSX MSFS profiles folder.\n\n"
+            "All third-party GSX profiles and your _GateFinder_Backup folder will remain completely untouched.\n\n"
+            "Do you want to proceed?"
+        )
+        if not ans:
+            return
+        self.save_settings_silent()
+        try:
+            res = self.backend.clear_all_gatefinder_gsx_profiles()
+            msg = str(res.get("message") or "Removed 0 GateFinder GSX files")
+            col = "#4ADE80" if res.get("ok") else "#F87171"
+            self.lbl_batch_gsx_status.configure(text=msg, text_color=col)
+            if self.batch_gsx_progress.winfo_ismapped():
+                self.batch_gsx_progress.pack_forget()
+        except Exception as e:
+            self.lbl_batch_gsx_status.configure(text=f"Error: {e}", text_color="#F87171")
+
+    def _apply_batch_gsx_ui_state(self, st):
+        if not isinstance(st, dict):
+            return
+        running = bool(st.get("running"))
+        done = int(st.get("done") or 0)
+        total = int(st.get("total") or 0)
+        msg = str(st.get("message") or "").strip()
+        try:
+            if running:
+                self.btn_batch_gsx.configure(state="disabled", text="Generating Default Profiles...")
+                if not self.btn_batch_gsx_cancel.winfo_ismapped():
+                    self.btn_batch_gsx_cancel.pack(side="left", padx=(8, 0))
+                if not self.batch_gsx_progress.winfo_ismapped():
+                    self.batch_gsx_progress.pack(anchor="w", pady=(5, 0), before=self.lbl_batch_gsx_status)
+                pct = (float(done) / float(total)) if total > 0 else 0.0
+                self.batch_gsx_progress.set(max(0.0, min(1.0, pct)))
+                self.lbl_batch_gsx_status.configure(text=msg or f"Generating... ({done}/{total})", text_color="#E2E8F0")
+            else:
+                self.btn_batch_gsx.configure(state="normal", text="Batch Generate Default GSX Profiles")
+                if self.btn_batch_gsx_cancel.winfo_ismapped():
+                    self.btn_batch_gsx_cancel.pack_forget()
+                if total > 0 and done >= total:
+                    if not self.batch_gsx_progress.winfo_ismapped():
+                        self.batch_gsx_progress.pack(anchor="w", pady=(5, 0), before=self.lbl_batch_gsx_status)
+                    self.batch_gsx_progress.set(1.0)
+                elif self.batch_gsx_progress.winfo_ismapped():
+                    self.batch_gsx_progress.pack_forget()
+                if msg:
+                    col = "#4ADE80" if not st.get("cancelled") else "#94A3B8"
+                    self.lbl_batch_gsx_status.configure(text=msg, text_color=col)
+        except Exception:
+            pass
+
+    def _poll_batch_gsx_progress(self):
+        try:
+            if not self.winfo_exists():
+                return
+            if not self.backend or not hasattr(self.backend, "get_batch_gsx_status"):
+                return
+            st = self.backend.get_batch_gsx_status()
+            if st.get("running") or st.get("finished_ts", 0) > 0:
+                self._apply_batch_gsx_ui_state(st)
+            if st.get("running"):
+                self.after(250, self._poll_batch_gsx_progress)
         except Exception:
             pass
 
@@ -2090,6 +2274,7 @@ class SettingsView(ctk.CTkFrame):
             "mars_overlap_protection": self.mars_overlap_protection_var.get() if hasattr(self, "mars_overlap_protection_var") else True,
             "auto_inject_gsx": self.auto_inject_gsx_var.get(),
             "force_cargo_mode": self.force_cargo_var.get(),
+            "cargo_va_prefixes": self.cargo_va_prefixes_entry.get().strip().upper() if hasattr(self, "cargo_va_prefixes_entry") else str(self.config.settings.get("cargo_va_prefixes", "") or "").strip().upper(),
             "send_crash_reports": self.send_crash_reports_var.get() if hasattr(self, "send_crash_reports_var") else True,
             "share_flight_stats": self.share_flight_stats_var.get() if hasattr(self, "share_flight_stats_var") else True,
             "show_maps": True,
@@ -2183,6 +2368,24 @@ class LidoVectorChart(ctk.CTkFrame):
         )
         self.lbl_simconnect_pill.pack(side="left", padx=(12, 5), pady=8)
 
+        self.lbl_collapsed_apt_title = ctk.CTkLabel(
+            self.header_bar,
+            text="",
+            height=32,
+            corner_radius=8,
+            fg_color="transparent",
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            padx=10
+        )
+        self.lbl_collapsed_apt_title.bind(
+            "<Button-1>",
+            lambda e: self.app_ref._on_active_airport_header_click()
+            if (self.app_ref and hasattr(self.app_ref, "_on_active_airport_header_click"))
+            else None
+        )
+        self._collapsed_apt_tip = Tooltip(self.lbl_collapsed_apt_title, "")
+
         btn_cfg = {
             "height": 34,
             "corner_radius": 8,
@@ -2227,9 +2430,10 @@ class LidoVectorChart(ctk.CTkFrame):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self._on_updater_click
         )
-        self.btn_updater.pack(side="left", padx=(4, 6), pady=8)
         self._updater_tooltip = Tooltip(self.btn_updater, "GateFinder is up to date. Click to check GitHub Releases.")
-        self.sync_updater_state()
+        if ENABLE_GITHUB_AUTO_UPDATER:
+            self.btn_updater.pack(side="left", padx=(4, 6), pady=8)
+            self.sync_updater_state()
 
         # Main Vector Drawing Canvas
         self.canvas = tkinter.Canvas(self, bg="#0B1120", highlightthickness=0, cursor="arrow")
@@ -2805,11 +3009,40 @@ class LidoVectorChart(ctk.CTkFrame):
         self._update_theme_buttons()
         self.redraw()
 
+    def set_collapsed_airport_title(self, title_str, show=False, is_arrival=False, can_edit=None):
+        if not hasattr(self, "lbl_collapsed_apt_title") or not self.lbl_collapsed_apt_title.winfo_exists():
+            return
+        clean_t = str(title_str or "").strip()
+        editable = bool(can_edit) if can_edit is not None else True
+        self.lbl_collapsed_apt_title.configure(
+            text=clean_t,
+            cursor="hand2" if (show and editable and clean_t) else ""
+        )
+        if hasattr(self, "_collapsed_apt_tip") and self._collapsed_apt_tip:
+            if show and editable and clean_t:
+                self._collapsed_apt_tip.text = (
+                    "Click to change arrival airport or divert to alternate"
+                    if is_arrival
+                    else "Click to enter or change departure airport ICAO"
+                )
+            else:
+                self._collapsed_apt_tip.text = ""
+        if show and clean_t:
+            if not self.lbl_collapsed_apt_title.winfo_ismapped():
+                self.lbl_collapsed_apt_title.pack(side="left", padx=(6, 8), pady=8, after=self.lbl_simconnect_pill)
+        else:
+            if self.lbl_collapsed_apt_title.winfo_ismapped():
+                self.lbl_collapsed_apt_title.pack_forget()
+
     def _on_updater_click(self):
         if self.app_ref and hasattr(self.app_ref, "on_updater_button_clicked"):
             self.app_ref.on_updater_button_clicked()
 
     def sync_updater_state(self):
+        if not ENABLE_GITHUB_AUTO_UPDATER:
+            if hasattr(self, "btn_updater") and self.btn_updater.winfo_exists() and self.btn_updater.winfo_ismapped():
+                self.btn_updater.pack_forget()
+            return
         if not hasattr(self, "btn_updater") or not self.btn_updater.winfo_exists():
             return
         app = self.app_ref
@@ -2854,6 +3087,8 @@ class LidoVectorChart(ctk.CTkFrame):
                 self._updater_tooltip.text = "GateFinder is up to date. Click to check GitHub Releases."
 
     def _adapt_header_bar_layout(self, width_px):
+        if not ENABLE_GITHUB_AUTO_UPDATER:
+            return
         if not hasattr(self, "btn_updater") or not self.btn_updater.winfo_exists():
             return
         logical_w = float(width_px) / self._get_canvas_scale()
@@ -3006,7 +3241,7 @@ class LidoVectorChart(ctk.CTkFrame):
         best_hb = None
         best_d2 = float("inf")
         for hb in reversed(self._stand_hitboxes):
-            x0, y0, x1, y1, s_ref, st_als, st_term, is_assigned = hb
+            x0, y0, x1, y1, s_ref, st_als, st_term, is_assigned = hb[:8]
             if not s_ref:
                 continue
             if (x0 - pad) <= mx <= (x1 + pad) and (y0 - pad) <= my <= (y1 + pad):
@@ -3031,23 +3266,37 @@ class LidoVectorChart(ctk.CTkFrame):
             rwy_pad = 4.0 * s_dpi
             st_pad = 5.0 * s_dpi
             mx, my = event.x, event.y
+            # Hit-test both runway threshold circles and taxiway badges by closest pixel distance
+            best_rwy = None
+            best_rwy_d = float("inf")
             if self.on_runway_click and self._rwy_hitboxes:
                 for rhb in reversed(self._rwy_hitboxes):
                     rx0, ry0, rx1, ry1, end_id, is_act = rhb
                     if (rx0 - rwy_pad) <= mx <= (rx1 + rwy_pad) and (ry0 - rwy_pad) <= my <= (ry1 + rwy_pad):
-                        self._close_stand_context_modal()
-                        if not is_act and end_id:
-                            self.on_runway_click(end_id)
-                            return
-                        break
+                        d_r = math.hypot(mx - 0.5 * (rx0 + rx1), my - 0.5 * (ry0 + ry1))
+                        if d_r < best_rwy_d:
+                            best_rwy_d = d_r
+                            best_rwy = rhb
+            best_twy = None
+            best_twy_d = float("inf")
             if self.on_taxiway_click and self._twy_hitboxes:
                 for thb in reversed(self._twy_hitboxes):
                     tx0, ty0, tx1, ty1, twy_ref, _, _ = thb
                     if tx0 <= mx <= tx1 and ty0 <= my <= ty1:
-                        self._close_stand_context_modal()
-                        self.canvas.delete("stand_hover_tooltip")
-                        self.on_taxiway_click(twy_ref)
-                        return
+                        d_t = math.hypot(mx - 0.5 * (tx0 + tx1), my - 0.5 * (ty0 + ty1))
+                        if d_t < best_twy_d:
+                            best_twy_d = d_t
+                            best_twy = thb
+            if best_twy is not None and (best_rwy is None or best_twy_d <= best_rwy_d or best_rwy[5]):
+                self._close_stand_context_modal()
+                self.canvas.delete("stand_hover_tooltip")
+                self.on_taxiway_click(best_twy[4])
+                return
+            if best_rwy is not None:
+                self._close_stand_context_modal()
+                if not best_rwy[5] and best_rwy[4]:
+                    self.on_runway_click(best_rwy[4])
+                    return
             hb = self._pick_stand_hitbox_at(mx, my, pad=st_pad)
             if hb is not None:
                 self.canvas.delete("stand_hover_tooltip")
@@ -3077,9 +3326,10 @@ class LidoVectorChart(ctk.CTkFrame):
 
     def _open_stand_context_modal(self, hb):
         self._close_stand_context_modal()
-        x0, y0, x1, y1, s_ref, st_als, st_term, is_assigned = hb
+        x0, y0, x1, y1, s_ref, st_als, st_term, is_assigned = hb[:8]
+        s_action_ref = hb[8] if len(hb) > 8 else s_ref
         cx = (x0 + x1) / 2.0
-        s_disp = _compact_gate_label(s_ref)
+        s_disp = s_ref if "(" in str(s_ref) else _compact_gate_label(s_ref)
         clean_term = _clean_terminal_label(st_term).upper()
 
         card = ctk.CTkFrame(
@@ -3125,7 +3375,7 @@ class LidoVectorChart(ctk.CTkFrame):
             hover_color="#0369A1",
             text_color="#FFFFFF",
             font=ctk.CTkFont(size=12, weight="bold"),
-            command=lambda g=s_ref: self._trigger_stand_reposition(g)
+            command=lambda g=s_action_ref: self._trigger_stand_reposition(g)
         )
         btn_warp.pack(fill="x", padx=12, pady=(0, 6 if not is_assigned else 10))
 
@@ -3139,7 +3389,7 @@ class LidoVectorChart(ctk.CTkFrame):
                 hover_color="#334155",
                 text_color="#E2E8F0",
                 font=ctk.CTkFont(size=12, weight="bold"),
-                command=lambda g=s_ref: self._trigger_stand_select_only(g)
+                command=lambda g=s_action_ref: self._trigger_stand_select_only(g)
             )
             btn_sel.pack(fill="x", padx=12, pady=(0, 10))
 
@@ -3260,17 +3510,28 @@ class LidoVectorChart(ctk.CTkFrame):
         pad_3 = 3.0 * s_dpi
         mx, my = event.x, event.y
         hit = None
+        best_rwy_h = None
+        best_rwy_hd = float("inf")
         for rhb in reversed(self._rwy_hitboxes):
             rx0, ry0, rx1, ry1, end_id, is_act = rhb
             if (rx0 - pad_3) <= mx <= (rx1 + pad_3) and (ry0 - pad_3) <= my <= (ry1 + pad_3):
-                hit = ("rwy", rx0, ry0, rx1, ry1, end_id, is_act)
-                break
-        if hit is None:
-            for thb in reversed(self._twy_hitboxes):
-                tx0, ty0, tx1, ty1, twy_ref, is_sel_twy, sel_ord = thb
-                if tx0 <= mx <= tx1 and ty0 <= my <= ty1:
-                    hit = ("twy", tx0, ty0, tx1, ty1, twy_ref, is_sel_twy, sel_ord)
-                    break
+                d_r = math.hypot(mx - 0.5 * (rx0 + rx1), my - 0.5 * (ry0 + ry1))
+                if d_r < best_rwy_hd:
+                    best_rwy_hd = d_r
+                    best_rwy_h = ("rwy", rx0, ry0, rx1, ry1, end_id, is_act)
+        best_twy_h = None
+        best_twy_hd = float("inf")
+        for thb in reversed(self._twy_hitboxes):
+            tx0, ty0, tx1, ty1, twy_ref, is_sel_twy, sel_ord = thb
+            if tx0 <= mx <= tx1 and ty0 <= my <= ty1:
+                d_t = math.hypot(mx - 0.5 * (tx0 + tx1), my - 0.5 * (ty0 + ty1))
+                if d_t < best_twy_hd:
+                    best_twy_hd = d_t
+                    best_twy_h = ("twy", tx0, ty0, tx1, ty1, twy_ref, is_sel_twy, sel_ord)
+        if best_twy_h is not None and (best_rwy_h is None or best_twy_hd <= best_rwy_hd or best_rwy_h[6]):
+            hit = best_twy_h
+        elif best_rwy_h is not None:
+            hit = best_rwy_h
         if hit is None:
             hit = self._pick_stand_hitbox_at(mx, my, pad=pad_3)
         if hit != self._hovered_stand_info:
@@ -3300,9 +3561,9 @@ class LidoVectorChart(ctk.CTkFrame):
             hdr_line = f"TAXIWAY {twy_ref}  {'SELECTED (#' + str(sel_ord) + ')' if is_sel_twy else 'INTERACTIVE ROUTE'}"
             al_line = f"Click to remove {twy_ref} from taxi route" if is_sel_twy else f"Click to route via Taxiway {twy_ref}"
         else:
-            x0, y0, x1, y1, s_ref, st_als, st_term, is_assigned = self._hovered_stand_info
+            x0, y0, x1, y1, s_ref, st_als, st_term, is_assigned = self._hovered_stand_info[:8]
             cx = (x0 + x1) / 2.0
-            s_disp = _compact_gate_label(s_ref)
+            s_disp = s_ref if "(" in str(s_ref) else _compact_gate_label(s_ref)
             clean_term = _clean_terminal_label(st_term).upper()
             hdr_parts = [f"STAND {s_disp}"]
             if is_assigned:
@@ -3427,7 +3688,7 @@ class LidoVectorChart(ctk.CTkFrame):
         terms_raw = ch.get("terminals") or ()
         stands_raw = ch.get("stands") or ()
         hps_raw = ch.get("holding_points") or ()
-        sig = (len(aprons_raw), len(twys_raw), len(terms_raw), len(stands_raw), len(hps_raw))
+        sig = (len(aprons_raw), len(twys_raw), len(terms_raw), len(stands_raw), len(hps_raw), int(ch.get("_stand_rev") or 0))
         rc = ch.get("_render_cache")
         if rc is not None and rc.get("sig") == sig:
             return rc
@@ -3464,7 +3725,7 @@ class LidoVectorChart(ctk.CTkFrame):
             is_lane = (twy.get("type") == "taxilane")
             ref = (twy.get("ref") or "").strip()
             ref_norm = re.sub(r'[\s_\-]+', '', ref.upper()) if ref else ""
-            if ref and len(ref) <= 7 and not is_lane:
+            if ref and len(ref) <= 10:
                 cand_indices = (n_pts // 4, n_pts // 2, (3 * n_pts) // 4) if n_pts >= 8 else (n_pts // 2,)
             else:
                 cand_indices = ()
@@ -3591,9 +3852,17 @@ class LidoVectorChart(ctk.CTkFrame):
 
             s_clean = s_ref.replace(" ", "").upper()
             s_norm = re.sub(r'([A-Z]*)0+(\d+)', r'\1\2', s_clean)
-            s_disp = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', s_ref, flags=re.I).replace(" ", "").upper() or s_ref
+            msfs_s = str(st.get("msfs_stand") or "").strip().upper()
+            alias_s = str(st.get("gsx_alias") or st.get("gate_alias") or "").strip()
+            base_disp = msfs_s or re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', s_ref, flags=re.I).replace(" ", "").upper() or s_ref
+            if alias_s:
+                short_al = re.sub(r'^GATE\s+', '', alias_s, flags=re.I).strip()
+                s_disp = f"{base_disp} ({short_al})" if short_al and short_al.upper() != base_disp.upper() else base_disp
+            else:
+                s_disp = base_disp
+            st_full_disp = str(st.get("display_label") or (f"{base_disp} ({alias_s})" if alias_s else base_disp))
             st_als = tuple(st.get("airlines") or ())
-            stands_meta.append((slat, slon, s_ref, s_clean, s_norm, s_disp, f_hdg, st_als, raw_t))
+            stands_meta.append((slat, slon, s_ref, s_clean, s_norm, s_disp, f_hdg, st_als, raw_t, st_full_disp))
 
         term_clusters = [
             (t_u, v[0] / v[5], v[1] / v[5], v[2], v[3], v[4], v[5])
@@ -4125,10 +4394,11 @@ class LidoVectorChart(ctk.CTkFrame):
         twy_label_positions = []
         twy_labels_by_ref = {}
         twy_draw_items = []
+        twy_deferred_cands = []
         lane_w_line = max(1.8 * s, twy_width * 0.65)
-        twy_edge_m = 30.0 * s
-        twy_same_d = 155.0 * s
-        twy_other_d = 32.0 * s
+        twy_edge_m = 22.0 * s
+        twy_same_d = 95.0 * s
+        twy_other_d = 20.0 * s
 
         for pts, min_la, max_la, min_lo, max_lo, is_lane, ref, ref_norm, cand_indices in rc["twys_meta"]:
             if max_la < v_min_lat or min_la > v_max_lat or max_lo < v_min_lon or min_lo > v_max_lon:
@@ -4157,13 +4427,20 @@ class LidoVectorChart(ctk.CTkFrame):
                     mx = flat[ci * 2]
                     my = flat[ci * 2 + 1]
                     if twy_edge_m < mx < w - twy_edge_m and twy_edge_m < my < h - twy_edge_m:
-                        same_list = twy_labels_by_ref.get(ref, ())
+                        same_list = twy_labels_by_ref.get(ref_norm, ())
                         if any(math.hypot(mx - px, my - py) < twy_same_d for px, py in same_list):
                             continue
                         if any(math.hypot(mx - ox, my - oy) < twy_other_d for _, ox, oy, _ in twy_label_positions):
+                            twy_deferred_cands.append((ref, mx, my, ref_norm))
                             continue
-                        twy_labels_by_ref.setdefault(ref, []).append((mx, my))
+                        twy_labels_by_ref.setdefault(ref_norm, []).append((mx, my))
                         twy_label_positions.append((ref, mx, my, ref_norm))
+
+        # Guarantee short connectors / unique named taxiways & taxilanes still get at least one clickable badge
+        for ref, mx, my, ref_norm in twy_deferred_cands:
+            if ref_norm not in twy_labels_by_ref:
+                twy_labels_by_ref.setdefault(ref_norm, []).append((mx, my))
+                twy_label_positions.append((ref, mx, my, ref_norm))
 
         if lmpp < 5.0:
             for flat, is_lane, _ in twy_draw_items:
@@ -4510,7 +4787,9 @@ class LidoVectorChart(ctk.CTkFrame):
             else:
                 lat_thr = (11.5 if lmpp < 1.2 else (14.5 if lmpp <= 2.0 else 20.0)) * s
                 lon_thr = (22.0 if lmpp < 1.2 else 28.0) * s
-            for slat, slon, s_ref, s_clean, s_norm, s_disp, s_hdg, st_als, st_term in all_stands_meta:
+            for st_tup in all_stands_meta:
+                slat, slon, s_ref, s_clean, s_norm, s_disp, s_hdg, st_als, st_term = st_tup[:9]
+                st_full_disp = st_tup[9] if len(st_tup) > 9 else s_disp
                 if slat < v_min_lat or slat > v_max_lat or slon < v_min_lon or slon > v_max_lon:
                     continue
                 if s_clean == assigned_gate or s_norm == assigned_norm or (assigned_digits and s_clean == assigned_digits):
@@ -4544,7 +4823,7 @@ class LidoVectorChart(ctk.CTkFrame):
                     logo_codes=st_als,
                     item_tags=map_tags
                 )
-                self._stand_hitboxes.append((bx0, by0, bx1, by1, s_ref, st_als, st_term, False))
+                self._stand_hitboxes.append((bx0, by0, bx1, by1, st_full_disp, st_als, st_term, False, s_ref))
 
         # 5b. Draw Terminal / Pier Names & Apron Names (ORLY 3, ORLY 4, APRON B, APRON C, etc.)
         drawn_area_labels = []
@@ -4663,8 +4942,20 @@ class LidoVectorChart(ctk.CTkFrame):
                 return best_d
 
             selected_badge_indices = set()
+            unused_badge_indices = set()
+            tr_map = (self.airport_data or {}).get("taxi_route") or {}
+            unused_idx_set_m = set(int(u_i) for u_i in (tr_map.get("unused_via_indices") or ()))
+            used_norms_m = {
+                cn for idx_c, cn in enumerate(custom_via_norms) if idx_c not in unused_idx_set_m
+            }
+            unused_only_norms_m = {
+                re.sub(r'[\s_\-]+', '', str(u_r or "").upper())
+                for u_r in (tr_map.get("unused_via") or ())
+                if u_r
+            } - used_norms_m
             if is_custom_twy and custom_via_norms:
                 for req_n in set(custom_via_norms):
+                    is_un_ref = req_n in unused_only_norms_m
                     cands = [
                         (idx_b, _dist_to_route_px(b_mx, b_my))
                         for idx_b, (_, b_mx, b_my, b_rn) in enumerate(vis_twy_badges)
@@ -4673,18 +4964,27 @@ class LidoVectorChart(ctk.CTkFrame):
                     if not cands:
                         continue
                     on_route_idxs = [idx_b for idx_b, d_px in cands if d_px <= on_route_d]
-                    if on_route_idxs:
+                    if on_route_idxs and not is_un_ref:
                         selected_badge_indices.update(on_route_idxs)
                     else:
                         nearest_idx = min(cands, key=lambda item: item[1])[0]
                         selected_badge_indices.add(nearest_idx)
+                        if is_un_ref:
+                            unused_badge_indices.add(nearest_idx)
 
             for idx_b, (ref, mx, my, ref_norm) in enumerate(vis_twy_badges):
                 is_sel_twy = (idx_b in selected_badge_indices)
+                is_un_twy = (idx_b in unused_badge_indices)
                 sel_ord = (custom_via_norms.index(ref_norm) + 1) if (is_sel_twy and ref_norm in custom_via_norms) else 0
                 rw = max(8.5, len(ref) * 3.8 + 4.5) * s
                 rh = 6.5 * s
                 c_cut = 2.0 * s
+                if is_sel_twy and is_un_twy:
+                    b_fill, b_outline, b_fg = "#B45309", "#92400E", "#FEF3C7"
+                elif is_sel_twy:
+                    b_fill, b_outline, b_fg = "#10B981", "#A7F3D0", "#FFFFFF"
+                else:
+                    b_fill, b_outline, b_fg = pal["twy_label_bg"], lbl_border, pal["twy_label_fg"]
                 self.canvas.create_polygon(
                     [
                         mx - rw + c_cut, my - rh,
@@ -4696,15 +4996,15 @@ class LidoVectorChart(ctk.CTkFrame):
                         mx - rw, my + rh - c_cut,
                         mx - rw, my - rh + c_cut
                     ],
-                    fill="#10B981" if is_sel_twy else pal["twy_label_bg"],
-                    outline="#A7F3D0" if is_sel_twy else lbl_border,
+                    fill=b_fill,
+                    outline=b_outline,
                     width=(1.8 if is_sel_twy else 1.2) * s,
                     tags=above_tags
                 )
                 self.canvas.create_text(
                     mx, my,
                     text=ref,
-                    fill="#FFFFFF" if is_sel_twy else pal["twy_label_fg"],
+                    fill=b_fg,
                     font=twy_font,
                     tags=above_tags
                 )
@@ -4716,11 +5016,16 @@ class LidoVectorChart(ctk.CTkFrame):
         # 8. Draw Assigned Gate Marker (Highlighted Lido AMM Directional Stand Tag + Airline Icon in front of tip)
         if self.airport_data and self.airport_data.get("lat") is not None and self.airport_data.get("lon") is not None:
             gx, gy = _proj(float(self.airport_data["lat"]), float(self.airport_data["lon"]))
-            gate_lbl = str(self.airport_data.get("gate") or "GATE")
-            g_disp = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', gate_lbl, flags=re.I).replace(" ", "").upper() or gate_lbl
+            gate_lbl = str(self.airport_data.get("gate_display") or self.airport_data.get("gate") or "GATE")
+            gate_raw_ref = str(self.airport_data.get("msfs_stand") or self.airport_data.get("gate") or "GATE")
+            if "(" in gate_lbl:
+                g_disp = gate_lbl
+            else:
+                g_disp = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', gate_lbl, flags=re.I).replace(" ", "").upper() or gate_lbl
             g_hdg = self.airport_data.get("heading")
             if g_hdg is None:
-                for _, _, _, s_clean, s_norm, _, st_hdg, _, _ in all_stands_meta:
+                for st_tup in all_stands_meta:
+                    s_clean, s_norm, st_hdg = st_tup[3], st_tup[4], st_tup[6]
                     if st_hdg is None:
                         continue
                     if s_clean == assigned_gate or s_norm == assigned_norm or (assigned_digits and s_clean == assigned_digits):
@@ -4730,7 +5035,8 @@ class LidoVectorChart(ctk.CTkFrame):
             hero_al = str(self.airport_data.get("airline_code") or "").strip().upper()
             hero_als_list = [hero_al] if hero_al else []
             assigned_term = str(self.airport_data.get("terminal") or "")
-            for _, _, _, s_clean, s_norm, _, _, st_als, st_term in all_stands_meta:
+            for st_tup in all_stands_meta:
+                s_clean, s_norm, st_als, st_term = st_tup[3], st_tup[4], st_tup[7], st_tup[8]
                 if s_clean == assigned_gate or s_norm == assigned_norm:
                     als = [str(a).upper() for a in st_als if a]
                     if not hero_al and als:
@@ -4752,7 +5058,7 @@ class LidoVectorChart(ctk.CTkFrame):
                 logo_codes=[hero_al] if hero_al else hero_als_list,
                 item_tags=above_tags
             )
-            self._stand_hitboxes.append((gx0, gy0, gx1, gy1, gate_lbl, tuple(hero_als_list), assigned_term, True))
+            self._stand_hitboxes.append((gx0, gy0, gx1, gy1, gate_lbl, tuple(hero_als_list), assigned_term, True, gate_raw_ref))
 
         # 9. Draw Live SimConnect User Aircraft Icon (only on ground and within airport area)
         self._draw_aircraft_layer(_proj, w, h, use_hdg_up)
@@ -4898,11 +5204,11 @@ class GUIApp(ctk.CTk):
         self._geom_save_after_id = None
 
         self.configure(fg_color="#121418")
-        self.title("MSFS 2024 - GateFinder V2.1.0")
+        self.title("MSFS 2024 - GateFinder V2.1.5")
         win_scale, work_left, work_top, work_w_phys, work_h_phys, logical_w, logical_h = self._get_dpi_work_area()
 
-        min_w = min(1180, max(860, int(logical_w * 0.78)))
-        min_h = min(700, max(500, int(logical_h * 0.68)))
+        min_w = min(780, max(560, int(logical_w * 0.45)))
+        min_h = min(560, max(440, int(logical_h * 0.65)))
         self._min_logical_w = min_w
         self._min_logical_h = min_h
         win_w = min(1600, max(min_w, int(logical_w * 0.88)))
@@ -5023,9 +5329,10 @@ class GUIApp(ctk.CTk):
         self._changelog_defer_count = 0
         self.check_sync_loop()
         
-        # Check for updates in background
-        import threading
-        threading.Thread(target=self.check_for_updates, daemon=True).start()
+        # Check for updates in background (disabled when ENABLE_GITHUB_AUTO_UPDATER is False)
+        if ENABLE_GITHUB_AUTO_UPDATER:
+            import threading
+            threading.Thread(target=self.check_for_updates, daemon=True).start()
         
         # Check if setup is needed
         if not has_sb_user:
@@ -5324,8 +5631,8 @@ class GUIApp(ctk.CTk):
 
                 sig = (
                     fd.get("aircraft"), fd.get("airline"),
-                    dep.get("icao"), dep.get("gate"), dep.get("gate_source"), dep.get("atc_runway_source"), dep.get("selected_runway"), dep.get("atc_runway"), bool(dep.get("custom_taxi_mode")), None if dep.get("atc_taxi_via") is None else tuple(dep.get("atc_taxi_via")), dep.get("bypassed_summary"),
-                    arr.get("icao"), arr.get("gate"), arr.get("gate_source"), arr.get("atc_runway_source"), arr.get("selected_runway"), arr.get("atc_runway"), bool(arr.get("custom_taxi_mode")), None if arr.get("atc_taxi_via") is None else tuple(arr.get("atc_taxi_via")), arr.get("bypassed_summary"),
+                    dep.get("icao"), dep.get("gate"), dep.get("gate_display"), dep.get("gate_source"), dep.get("atc_runway_source"), dep.get("selected_runway"), dep.get("atc_runway"), bool(dep.get("custom_taxi_mode")), None if dep.get("atc_taxi_via") is None else tuple(dep.get("atc_taxi_via")), dep.get("bypassed_summary"),
+                    arr.get("icao"), arr.get("gate"), arr.get("gate_display"), arr.get("gate_source"), arr.get("atc_runway_source"), arr.get("selected_runway"), arr.get("atc_runway"), bool(arr.get("custom_taxi_mode")), None if arr.get("atc_taxi_via") is None else tuple(arr.get("atc_taxi_via")), arr.get("bypassed_summary"),
                     self.active_phase, eff_map_hib, show_maps_cfg, is_airborne
                 )
                 self.last_flight_data = fd
@@ -5483,7 +5790,7 @@ class GUIApp(ctk.CTk):
                 if self.lbl_live_status_pill.winfo_ismapped():
                     self.lbl_live_status_pill.pack_forget()
 
-        gate_val = airport_data.get("gate") or "N/A"
+        gate_val = airport_data.get("gate_display") or airport_data.get("gate") or "N/A"
         if airport_data.get("osm") and gate_val != "N/A":
             gate_val = f"Stand {gate_val}"
         sel_rwy = airport_data.get("selected_runway") or "RWY"
@@ -5517,6 +5824,8 @@ class GUIApp(ctk.CTk):
                     self._sb_gsx_tip.text = tip_gsx
                     self._sb_gsx_pill.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(0, 0))
 
+        self._update_sidebar_gsx_profile_strip(airport_data)
+
     def _on_root_configure(self, event=None):
         if event is not None and event.widget != self:
             return
@@ -5526,8 +5835,8 @@ class GUIApp(ctk.CTk):
                 return
             if st == "normal":
                 w, h, x, y = self._parse_geometry_string(self.geometry())
-                min_lw = min(900, int(getattr(self, "_min_logical_w", 900)))
-                min_lh = min(550, int(getattr(self, "_min_logical_h", 500)))
+                min_lw = min(780, int(getattr(self, "_min_logical_w", 780)))
+                min_lh = min(560, int(getattr(self, "_min_logical_h", 560)))
                 if w is not None and h is not None and w >= min_lw and h >= min_lh:
                     self._last_normal_geom = {
                         "w": int(w),
@@ -5535,6 +5844,10 @@ class GUIApp(ctk.CTk):
                         "x": int(x if x is not None else self.winfo_x()),
                         "y": int(y if y is not None else self.winfo_y()),
                     }
+                if w is not None and w >= min_lw:
+                    self._apply_responsive_header_layout(w)
+            elif st == "zoomed":
+                self._apply_responsive_header_layout(self._get_dpi_work_area()[5])
             if getattr(self, "_geom_save_after_id", None) is not None:
                 try:
                     self.after_cancel(self._geom_save_after_id)
@@ -5552,8 +5865,8 @@ class GUIApp(ctk.CTk):
             st = self.state()
             if st == "normal":
                 w, h, x, y = self._parse_geometry_string(self.geometry())
-                min_lw = min(900, int(getattr(self, "_min_logical_w", 900)))
-                min_lh = min(550, int(getattr(self, "_min_logical_h", 500)))
+                min_lw = min(780, int(getattr(self, "_min_logical_w", 780)))
+                min_lh = min(560, int(getattr(self, "_min_logical_h", 560)))
                 if w is not None and h is not None and w >= min_lw and h >= min_lh:
                     self._last_normal_geom = {
                         "w": int(w),
@@ -5561,6 +5874,10 @@ class GUIApp(ctk.CTk):
                         "x": int(x if x is not None else self.winfo_x()),
                         "y": int(y if y is not None else self.winfo_y()),
                     }
+                if w is not None and w >= min_lw:
+                    self._apply_responsive_header_layout(w)
+            elif st == "zoomed":
+                self._apply_responsive_header_layout(self._get_dpi_work_area()[5])
             base = dict(getattr(self, "_last_normal_geom", None) or {})
             if not base:
                 return
@@ -5618,6 +5935,11 @@ class GUIApp(ctk.CTk):
             pass
 
     def _refresh_updater_buttons(self):
+        if not ENABLE_GITHUB_AUTO_UPDATER:
+            hdr_btn = getattr(self, "btn_header_updater", None)
+            if hdr_btn and hdr_btn.winfo_exists() and hdr_btn.winfo_ismapped():
+                hdr_btn.pack_forget()
+            return
         has_chart = bool(getattr(self, "vector_chart", None) and self.vector_chart.winfo_exists())
         if has_chart and hasattr(self.vector_chart, "sync_updater_state"):
             self.vector_chart.sync_updater_state()
@@ -5649,6 +5971,8 @@ class GUIApp(ctk.CTk):
                     hdr_btn.pack_forget()
 
     def on_updater_button_clicked(self):
+        if not ENABLE_GITHUB_AUTO_UPDATER:
+            return
         st = getattr(self, "_updater_state", "up_to_date")
         if st in ("checking", "downloading", "installing"):
             return
@@ -5661,9 +5985,11 @@ class GUIApp(ctk.CTk):
         threading.Thread(target=lambda: self.check_for_updates(manual=True), daemon=True).start()
 
     def check_for_updates(self, manual=False):
+        if not ENABLE_GITHUB_AUTO_UPDATER:
+            return
         import urllib.request
         import json
-        current_ver = "2.1.0"
+        current_ver = "2.1.5"
         t0 = time.monotonic()
         found_update = False
         found_tag = ""
@@ -5681,7 +6007,7 @@ class GUIApp(ctk.CTk):
             req = urllib.request.Request(
                 "https://api.github.com/repos/wildbill75/gsx-gatefinder/releases/latest",
                 headers={
-                    "User-Agent": "GateFinder-Updater/2.1.0",
+                    "User-Agent": "GateFinder-Updater/2.1.5",
                     "Accept": "application/vnd.github+json",
                 },
             )
@@ -5773,7 +6099,7 @@ class GUIApp(ctk.CTk):
                 os.makedirs(staging_dir, exist_ok=True)
 
                 dl_file = os.path.join(staging_dir, "release_pkg.zip" if asset_kind == "zip" else "GateFinder.exe")
-                req = urllib.request.Request(dl_url, headers={"User-Agent": "GateFinder-Updater/2.1.0"})
+                req = urllib.request.Request(dl_url, headers={"User-Agent": "GateFinder-Updater/2.1.5"})
                 with urllib.request.urlopen(req, timeout=30) as resp, open(dl_file, "wb") as out_f:
                     total_sz = int(resp.headers.get("Content-Length") or 0)
                     read_sz = 0
@@ -5926,6 +6252,190 @@ class GUIApp(ctk.CTk):
 
         threading.Thread(target=_dl_worker, daemon=True).start()
 
+    def _get_cached_bold_font(self, size: int):
+        cache = getattr(self, "_cached_hdr_fonts", None)
+        if cache is None:
+            cache = {}
+            self._cached_hdr_fonts = cache
+        f = cache.get(size)
+        if f is None:
+            f = ctk.CTkFont(size=size, weight="bold")
+            cache[size] = f
+        return f
+
+    def _apply_responsive_header_layout(self, logical_win_w=None, force=False):
+        try:
+            if logical_win_w is None:
+                try:
+                    w_px = int(self.winfo_width() or 0)
+                    if w_px > 100:
+                        win_scale = max(0.5, float(self._get_window_scaling()))
+                        logical_win_w = int(round(w_px / win_scale))
+                    else:
+                        logical_win_w = int((getattr(self, "_last_normal_geom", None) or {}).get("w") or 1600)
+                except Exception:
+                    logical_win_w = int((getattr(self, "_last_normal_geom", None) or {}).get("w") or 1600)
+
+            lw = int(logical_win_w)
+            if lw <= 900:
+                tier = "ultra"
+            elif lw <= 1040:
+                tier = "split"
+            elif lw <= 1160:
+                tier = "compact"
+            else:
+                tier = "normal"
+
+            if not force and getattr(self, "_last_hdr_tier", None) == tier:
+                return
+            self._last_hdr_tier = tier
+
+            if tier == "normal":
+                hdr_outer_padx = 16
+                btn_set_cfg = {"width": 116, "height": 46, "font_sz": 13, "padx": (8, 16)}
+                btn_imp_cfg = {"width": 182, "height": 46, "font_sz": 13, "padx": 6, "text": "Import SimBrief"}
+                strip_padx = (16, 8)
+                pill_h = 46
+                al_sz, sub_sz = 15, 14
+                al_padx, sub_padx, pill_pady = 18, 14, 6
+                gap_px = 8
+                show_logo, show_reg = True, True
+                tab_pady = 11
+                tab_title_sz, tab_title_padx = 15, (6, 16)
+                tab_pill_sz, tab_pill_padx, tab_pill_pady, tab_gap = 14, 18, 7, 8
+                short_tab_titles = False
+            elif tier == "compact":
+                hdr_outer_padx = 12
+                btn_set_cfg = {"width": 86, "height": 40, "font_sz": 12, "padx": (4, 10)}
+                btn_imp_cfg = {"width": 128, "height": 40, "font_sz": 12, "padx": 4, "text": "Import SimBrief"}
+                strip_padx = (10, 4)
+                pill_h = 40
+                al_sz, sub_sz = 13, 12
+                al_padx, sub_padx, pill_pady = 10, 8, 4
+                gap_px = 6
+                show_logo, show_reg = True, True
+                tab_pady = 8
+                tab_title_sz, tab_title_padx = 13, (4, 8)
+                tab_pill_sz, tab_pill_padx, tab_pill_pady, tab_gap = 12, 10, 5, 5
+                short_tab_titles = False
+            elif tier == "split":
+                hdr_outer_padx = 10
+                btn_set_cfg = {"width": 78, "height": 38, "font_sz": 12, "padx": (4, 10)}
+                btn_imp_cfg = {"width": 96, "height": 38, "font_sz": 12, "padx": 4, "text": "SimBrief"}
+                strip_padx = (10, 4)
+                pill_h = 38
+                al_sz, sub_sz = 12, 11
+                al_padx, sub_padx, pill_pady = 8, 6, 4
+                gap_px = 5
+                show_logo, show_reg = True, False
+                tab_pady = 7
+                tab_title_sz, tab_title_padx = 12, (4, 6)
+                tab_pill_sz, tab_pill_padx, tab_pill_pady, tab_gap = 11, 8, 4, 4
+                short_tab_titles = False
+            else:
+                hdr_outer_padx = 8
+                btn_set_cfg = {"width": 70, "height": 36, "font_sz": 11, "padx": (3, 8)}
+                btn_imp_cfg = {"width": 86, "height": 36, "font_sz": 11, "padx": 3, "text": "SimBrief"}
+                strip_padx = (8, 4)
+                pill_h = 36
+                al_sz, sub_sz = 11, 11
+                al_padx, sub_padx, pill_pady = 6, 5, 3
+                gap_px = 4
+                show_logo, show_reg = False, False
+                tab_pady = 6
+                tab_title_sz, tab_title_padx = 11, (2, 5)
+                tab_pill_sz, tab_pill_padx, tab_pill_pady, tab_gap = 11, 6, 4, 4
+                short_tab_titles = True
+
+            if hasattr(self, "header_frame") and self.header_frame.winfo_exists():
+                self.header_frame.pack_configure(padx=hdr_outer_padx)
+            if hasattr(self, "tabs_bar") and self.tabs_bar.winfo_exists():
+                self.tabs_bar.pack_configure(padx=hdr_outer_padx)
+
+            if hasattr(self, "btn_settings") and self.btn_settings.winfo_exists():
+                self.btn_settings.configure(
+                    width=btn_set_cfg["width"], height=btn_set_cfg["height"],
+                    font=self._get_cached_bold_font(btn_set_cfg["font_sz"])
+                )
+                self.btn_settings.pack_configure(padx=btn_set_cfg["padx"])
+            if hasattr(self, "btn_import") and self.btn_import.winfo_exists():
+                imp_kw = {
+                    "width": btn_imp_cfg["width"],
+                    "height": btn_imp_cfg["height"],
+                    "font": self._get_cached_bold_font(btn_imp_cfg["font_sz"]),
+                }
+                if not getattr(self, "_is_importing_ofp", False):
+                    imp_kw["text"] = btn_imp_cfg["text"]
+                self.btn_import.configure(**imp_kw)
+                self.btn_import.pack_configure(padx=btn_imp_cfg["padx"])
+            if hasattr(self, "flight_strip_frame") and self.flight_strip_frame.winfo_exists():
+                self.flight_strip_frame.configure(height=pill_h)
+                self.flight_strip_frame.pack_configure(padx=strip_padx)
+
+            ph_lbl = getattr(self, "_lbl_strip_placeholder", None)
+            if ph_lbl and ph_lbl.winfo_exists():
+                ph_lbl.configure(
+                    height=pill_h,
+                    font=self._get_cached_bold_font(sub_sz if tier != "normal" else 13),
+                    padx=al_padx, pady=pill_pady
+                )
+
+            lbl_al = getattr(self, "_lbl_strip_al", None)
+            lbl_cs = getattr(self, "_lbl_strip_cs", None)
+            lbl_reg = getattr(self, "_lbl_strip_reg", None)
+            lbl_ac = getattr(self, "_lbl_strip_ac", None)
+            lbl_logo = getattr(self, "_lbl_strip_logo", None)
+
+            if lbl_al and lbl_al.winfo_exists():
+                raw_al = str(getattr(self, "_raw_strip_al_txt", "") or lbl_al.cget("text") or "").strip()
+                al_disp = f"   {raw_al}   " if tier == "normal" else f" {raw_al} "
+                lbl_al.configure(text=al_disp, height=pill_h, font=self._get_cached_bold_font(al_sz), padx=al_padx, pady=pill_pady)
+                if lbl_al.winfo_ismapped():
+                    lbl_al.pack_configure(padx=(0, gap_px))
+            if lbl_ac and lbl_ac.winfo_exists():
+                raw_ac = str(getattr(self, "_raw_strip_ac_txt", "") or lbl_ac.cget("text") or "").strip()
+                ac_disp = f"  {raw_ac}  " if tier == "normal" else f" {raw_ac} "
+                lbl_ac.configure(text=ac_disp, height=pill_h, font=self._get_cached_bold_font(sub_sz), padx=sub_padx, pady=pill_pady)
+
+            if lbl_cs and lbl_cs.winfo_exists():
+                raw_cs = str(getattr(self, "_raw_strip_cs_txt", "") or lbl_cs.cget("text") or "").strip()
+                cs_disp = (f"  {raw_cs}  " if tier == "normal" else f" {raw_cs} ") if raw_cs else ""
+                lbl_cs.configure(text=cs_disp, height=pill_h, font=self._get_cached_bold_font(sub_sz), padx=sub_padx, pady=pill_pady)
+                if lbl_cs.winfo_ismapped():
+                    lbl_cs.pack_configure(padx=(0, gap_px))
+
+            if lbl_logo and lbl_logo.winfo_exists() and lbl_al and lbl_al.winfo_exists():
+                has_img = getattr(lbl_logo, "_image", None) is not None or bool(lbl_logo.cget("image"))
+                if show_logo and has_img and lbl_al.winfo_ismapped():
+                    lbl_logo.configure(height=pill_h)
+                    lbl_logo.pack(side="left", padx=(0, gap_px), before=lbl_al)
+                else:
+                    lbl_logo.pack_forget()
+
+            if lbl_reg and lbl_reg.winfo_exists() and lbl_ac and lbl_ac.winfo_exists():
+                has_reg_txt = bool(str(lbl_reg.cget("text") or "").strip())
+                if show_reg and has_reg_txt and lbl_ac.winfo_ismapped():
+                    lbl_reg.configure(height=pill_h, font=self._get_cached_bold_font(sub_sz), padx=sub_padx, pady=pill_pady)
+                    lbl_reg.pack(side="left", padx=(0, gap_px), before=lbl_ac)
+                else:
+                    lbl_reg.pack_forget()
+
+            if hasattr(self, "_phase_tab_widgets"):
+                for ph_k, w_map in self._phase_tab_widgets.items():
+                    if not w_map:
+                        continue
+                    w_map["inner"].pack_configure(pady=tab_pady)
+                    t_txt = ("DEP" if ph_k == "departure" else "ARR") if short_tab_titles else ("DEPARTURE" if ph_k == "departure" else "ARRIVAL")
+                    w_map["lbl_title"].configure(text=t_txt, font=self._get_cached_bold_font(tab_title_sz))
+                    w_map["lbl_title"].pack_configure(padx=tab_title_padx)
+                    w_map["pill_icao"].pack_configure(padx=(0, tab_gap))
+                    w_map["pill_stand"].pack_configure(padx=(0, tab_gap))
+                    for l_key in ("lbl_icao", "lbl_stand", "lbl_rwy"):
+                        w_map[l_key].configure(font=self._get_cached_bold_font(tab_pill_sz))
+                        w_map[l_key].pack_configure(padx=tab_pill_padx, pady=tab_pill_pady)
+        except Exception:
+            pass
+
     def create_widgets(self):
         # Sleek EFB Top Navigation & SimBrief Dispatch Header Bar (Zero borders)
         self.header_frame = ctk.CTkFrame(self, fg_color="#1B1E24", corner_radius=12, border_width=0)
@@ -5960,9 +6470,9 @@ class GUIApp(ctk.CTk):
         # Left/Center SimBrief OFP Summary Pill Container (fixed 46px height when empty so header never stretches vertically)
         self.flight_strip_frame = ctk.CTkFrame(self.header_frame, fg_color="transparent", height=46, width=1)
         self.flight_strip_frame.pack(side="left", padx=(16, 8), pady=12)
-        ctk.CTkLabel(
+        self._lbl_strip_placeholder = ctk.CTkLabel(
             self.flight_strip_frame,
-            text="GATEFINDER V2.1.0  •  SIMBRIEF EFB DISPATCH",
+            text="GATEFINDER V2.1.5  •  SIMBRIEF EFB DISPATCH",
             height=46,
             fg_color="#2B303B",
             text_color="#94A3B8",
@@ -5970,7 +6480,8 @@ class GUIApp(ctk.CTk):
             font=ctk.CTkFont(size=13, weight="bold"),
             padx=18,
             pady=6,
-        ).pack(side="left")
+        )
+        self._lbl_strip_placeholder.pack(side="left")
 
         # Dedicated container for update banner
         self.update_banner_container = ctk.CTkFrame(self, fg_color="transparent")
@@ -6032,33 +6543,43 @@ class GUIApp(ctk.CTk):
             lbl_rwy.pack(padx=18, pady=7)
 
             def _on_stand_pill_click(event, p=phase_key):
-                if p == "arrival" and (not self.last_flight_data or not (self.last_flight_data.get("arrival") or {}).get("icao")):
-                    self.after(20, self._open_change_arrival_modal)
+                if not self.last_flight_data or not (self.last_flight_data.get(p) or {}).get("icao"):
+                    if p == "departure" and self.last_flight_data and bool(self.last_flight_data.get("is_airborne", False)):
+                        self._show_airborne_departure_locked_toast()
+                        return "break"
+                    self.after(20, lambda ph=p: self._open_change_airport_modal(ph))
                     return "break"
                 self.switch_phase(p, manual=True)
                 self.after(40, lambda: self._open_manual_stand_picker_modal(phase=p))
                 return "break"
 
-            def _on_arr_icao_pill_click(event):
-                if self.last_flight_data and (self.last_flight_data.get("arrival") or {}).get("icao"):
-                    self.switch_phase("arrival", manual=True)
-                self.after(30, self._open_change_arrival_modal)
+            def _on_icao_pill_click(event, p=phase_key):
+                if p == "departure" and self.last_flight_data and bool(self.last_flight_data.get("is_airborne", False)):
+                    self._show_airborne_departure_locked_toast()
+                    return "break"
+                if self.last_flight_data and (self.last_flight_data.get(p) or {}).get("icao"):
+                    self.switch_phase(p, manual=True)
+                self.after(30, lambda ph=p: self._open_change_airport_modal(ph))
                 return "break"
 
             all_w = (card, inner, lbl_title, pill_icao, lbl_icao, pill_stand, lbl_stand, pill_rwy, lbl_rwy)
             for w in all_w:
                 if w in (pill_stand, lbl_stand):
                     w.bind("<Button-1>", _on_stand_pill_click)
-                elif phase_key == "arrival" and w in (pill_icao, lbl_icao):
-                    w.bind("<Button-1>", _on_arr_icao_pill_click)
+                elif w in (pill_icao, lbl_icao):
+                    w.bind("<Button-1>", _on_icao_pill_click)
                 else:
                     w.bind("<Button-1>", lambda e, p=phase_key: self.switch_phase(p, manual=True))
                 w.bind("<Enter>", lambda e, p=phase_key: self._on_phase_zone_enter(p), add="+")
                 w.bind("<Leave>", lambda e, p=phase_key: self._on_phase_zone_leave(p), add="+")
 
-            if phase_key == "arrival":
-                _arr_ic_tip = Tooltip(pill_icao, "Arrival Airport - Click to change arrival airport or divert to alternate")
-                _arr_ic_tip.bind_child(lbl_icao)
+            _ic_tip_txt = (
+                "Departure Airport - Click to enter or change departure airport ICAO"
+                if phase_key == "departure"
+                else "Arrival Airport - Click to enter or change arrival airport or divert to alternate"
+            )
+            _ic_tip = Tooltip(pill_icao, _ic_tip_txt)
+            _ic_tip.bind_child(lbl_icao)
 
             self._phase_tab_widgets[phase_key] = {
                 "card": card,
@@ -6076,6 +6597,7 @@ class GUIApp(ctk.CTk):
         _build_phase_zone(0, "departure", "DEPARTURE")
         _build_phase_zone(1, "arrival", "ARRIVAL")
         self._apply_phase_tabs_visual_state()
+        self._apply_responsive_header_layout()
 
         # Main Full-Screen Workspace Frame
         self.results_frame = ctk.CTkFrame(self.main_view_frame, corner_radius=0, fg_color="transparent", border_width=0)
@@ -6083,7 +6605,7 @@ class GUIApp(ctk.CTk):
         
         self.placeholder_lbl = ctk.CTkLabel(
             self.results_frame,
-            text="Click 'Import SimBrief' to load your OFP, or click 'ARRIVAL' to set a destination airport manually.",
+            text="Click 'Import SimBrief' to load your OFP, or click 'DEPARTURE' / 'ARRIVAL' to enter an airport ICAO manually.",
             font=ctk.CTkFont(size=15, weight="bold"),
             text_color="#94A3B8"
         )
@@ -6177,17 +6699,15 @@ class GUIApp(ctk.CTk):
     def switch_phase(self, phase, manual=False):
         if phase not in ("departure", "arrival"):
             return
-        if phase == "arrival" and (not self.last_flight_data or not (self.last_flight_data.get("arrival") or {}).get("icao")):
-            if manual:
-                self._open_change_arrival_modal()
-            return
-        if phase == "departure" and self.last_flight_data and not (self.last_flight_data.get("departure") or {}).get("icao"):
-            return
         if phase == "departure" and self.last_flight_data:
             is_airborne = bool(self.last_flight_data.get("is_airborne", False))
             if is_airborne:
                 self._show_airborne_departure_locked_toast()
                 return
+        if not self.last_flight_data or not (self.last_flight_data.get(phase) or {}).get("icao"):
+            if manual:
+                self._open_change_airport_modal(phase)
+            return
         if manual:
             self.user_manual_phase_override = True
             if phase == self.active_phase and getattr(self, "_last_rendered_signature", None) is not None:
@@ -6384,6 +6904,54 @@ class GUIApp(ctk.CTk):
             self._last_rendered_signature = None
             self.render_results(self.last_flight_data)
 
+        if self.backend.current_flight_data and changed_keys and (
+            "force_cargo_mode" in changed_keys or "cargo_va_prefixes" in changed_keys
+        ):
+            delay_ms = 120 if "force_cargo_mode" in changed_keys else 650
+            self._schedule_cargo_settings_recompute(delay_ms=delay_ms)
+
+    def _schedule_cargo_settings_recompute(self, delay_ms=150):
+        prev_job = getattr(self, "_cargo_recompute_job", None)
+        if prev_job is not None:
+            try:
+                self.after_cancel(prev_job)
+            except Exception:
+                pass
+            self._cargo_recompute_job = None
+
+        def _kick():
+            self._cargo_recompute_job = None
+            if getattr(self, "_is_importing_ofp", False) or getattr(self, "_cargo_recompute_running", False):
+                self._cargo_recompute_job = self.after(300, _kick)
+                return
+            if not getattr(self.backend, "current_flight_data", None):
+                return
+            self._cargo_recompute_running = True
+            import threading
+
+            def _worker():
+                new_fd = None
+                try:
+                    new_fd = self.backend.recompute_active_flight_for_cargo_settings()
+                except Exception as exc:
+                    print(f"[GUI] Error recomputing flight for cargo settings: {exc}")
+
+                def _apply():
+                    self._cargo_recompute_running = False
+                    if isinstance(new_fd, dict):
+                        self.last_flight_data = self.backend.get_dynamic_flight_data() or new_fd
+                        self._last_rendered_signature = None
+                        try:
+                            self.render_results(self.last_flight_data)
+                        except Exception as r_exc:
+                            print(f"[GUI] Error rendering flight after cargo recompute: {r_exc}")
+
+                self.after(0, _apply)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        self._cargo_recompute_job = self.after(max(50, int(delay_ms)), _kick)
+
     def _close_startup_splash(self):
         sp = getattr(self, "_startup_splash", None)
         self._startup_splash = None
@@ -6483,7 +7051,7 @@ class GUIApp(ctk.CTk):
         _render_blue_gradient_bar(0.06)
 
         lbl_ver_ftr = ctk.CTkLabel(
-            prog_card, text="V2.1.0 • © 2026 Sidestick Priority",
+            prog_card, text="V2.1.5 • © 2026 Sidestick Priority",
             font=ctk.CTkFont(size=11), text_color="#475569"
         )
         lbl_ver_ftr.place(relx=1.0, rely=1.0, x=-20, y=-12, anchor="se")
@@ -6496,7 +7064,7 @@ class GUIApp(ctk.CTk):
             return sp
         sp_w, sp_h = 520, 330
         splash = ctk.CTkToplevel(self)
-        splash.title("GateFinder V2.1.0")
+        splash.title("GateFinder V2.1.5")
         splash.overrideredirect(True)
         splash.configure(fg_color="#0B0E14")
         self._apply_window_icon(splash)
@@ -7236,7 +7804,27 @@ class GUIApp(ctk.CTk):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_active_airport_header_click(self):
+        if self.active_phase == "departure":
+            if self.last_flight_data and bool(self.last_flight_data.get("is_airborne", False)):
+                self._show_airborne_departure_locked_toast()
+                return
+            self._open_change_airport_modal("departure")
+        else:
+            self._open_change_airport_modal("arrival")
+
+    def _open_change_departure_modal(self):
+        self._open_change_airport_modal("departure")
+
     def _open_change_arrival_modal(self):
+        self._open_change_airport_modal("arrival")
+
+    def _open_change_airport_modal(self, phase="arrival"):
+        target_phase = "departure" if str(phase or "").strip().lower() == "departure" else "arrival"
+        is_dep = (target_phase == "departure")
+        if is_dep and self.last_flight_data and bool(self.last_flight_data.get("is_airborne", False)):
+            self._show_airborne_departure_locked_toast()
+            return
         if getattr(self, "_is_importing_ofp", False) or getattr(self, "_ofp_modal_open", False):
             return
         self._ofp_modal_open = True
@@ -7244,21 +7832,76 @@ class GUIApp(ctk.CTk):
 
         cam = self._get_active_camaieu()
         fd = self.last_flight_data or {}
-        cur_arr = str(((fd.get("arrival") or {}).get("icao")) or "").strip().upper()
-        sb_alts = [
-            a for a in (fd.get("simbrief_alternates") or [])
-            if isinstance(a, dict) and a.get("icao") and str(a["icao"]).upper() != cur_arr
-        ][:2]
-        sched_arr = str(fd.get("simbrief_scheduled_arrival") or "").strip().upper()
-        show_revert_sched = bool(sched_arr and sched_arr != cur_arr)
+        cur_icao = str(((fd.get(target_phase) or {}).get("icao")) or "").strip().upper()
 
-        extra_rows = len(sb_alts) + (1 if show_revert_sched else 0)
+        quick_buttons = []
+        if is_dep:
+            try:
+                sc = getattr(self.backend, "simconnect_manager", None)
+                if (
+                    sc
+                    and sc.connected
+                    and not getattr(sc, "in_menu", False)
+                    and sc.user_on_ground is not False
+                    and sc.user_lat is not None
+                    and sc.user_lon is not None
+                ):
+                    live_apt = self.backend.detect_live_msfs_airport(float(sc.user_lat), float(sc.user_lon))
+                    if live_apt and live_apt.get("icao"):
+                        l_ic = str(live_apt["icao"]).strip().upper()
+                        l_nm = str(live_apt.get("name") or "").strip()
+                        if l_ic and l_ic != cur_icao:
+                            lbl_l = f"Live MSFS Airport: {l_ic}" + (f" ({l_nm})" if l_nm and l_nm.upper() != l_ic else "")
+                            if len(lbl_l) > 46:
+                                lbl_l = f"Live MSFS Airport: {l_ic}"
+                            quick_buttons.append((l_ic, lbl_l, cam["s2"], cam["s1"], f"Switch departure to live MSFS airport {l_ic}."))
+            except Exception:
+                pass
+            sched_dep = str(fd.get("simbrief_scheduled_departure") or "").strip().upper()
+            if sched_dep and sched_dep != cur_icao and all(qb[0] != sched_dep for qb in quick_buttons):
+                quick_buttons.append((
+                    sched_dep,
+                    f"Scheduled Departure: {sched_dep}",
+                    cam["s3"],
+                    cam["s2"],
+                    f"Revert departure back to SimBrief scheduled origin {sched_dep}.",
+                ))
+        else:
+            sb_alts = [
+                a for a in (fd.get("simbrief_alternates") or [])
+                if isinstance(a, dict) and a.get("icao") and str(a["icao"]).upper() != cur_icao
+            ][:2]
+            for alt_item in sb_alts:
+                alt_ic = str(alt_item.get("icao") or "").upper()
+                alt_nm = str(alt_item.get("name") or "").strip()
+                alt_rwy = str(alt_item.get("plan_rwy") or "").upper()
+                btn_lbl = f"SimBrief Alternate: {alt_ic}" + (f" ({alt_nm})" if alt_nm and alt_nm.upper() != alt_ic else "")
+                if len(btn_lbl) > 46:
+                    btn_lbl = f"SimBrief Alternate: {alt_ic}"
+                quick_buttons.append((
+                    alt_ic,
+                    btn_lbl,
+                    cam["s2"],
+                    cam["s1"],
+                    f"Switch arrival to SimBrief Alternate {alt_ic}" + (f" (Planned RWY {alt_rwy})" if alt_rwy else ""),
+                ))
+            sched_arr = str(fd.get("simbrief_scheduled_arrival") or "").strip().upper()
+            if sched_arr and sched_arr != cur_icao and all(qb[0] != sched_arr for qb in quick_buttons):
+                quick_buttons.append((
+                    sched_arr,
+                    f"Scheduled Arrival: {sched_arr}",
+                    cam["s3"],
+                    cam["s2"],
+                    f"Revert arrival back to SimBrief scheduled destination {sched_arr}.",
+                ))
+
+        extra_rows = len(quick_buttons)
         dlg_w = 470
         dlg_h = 220 + (extra_rows * 40)
 
         dlg = ctk.CTkToplevel(self)
         self._apply_window_icon(dlg)
-        dlg.title("Change Arrival Airport")
+        dlg.title("Change Departure Airport" if is_dep else "Change Arrival Airport")
         dlg.geometry(f"{dlg_w}x{dlg_h}")
         dlg.resizable(False, False)
         dlg.configure(fg_color="#0F172A")
@@ -7281,16 +7924,23 @@ class GUIApp(ctk.CTk):
 
         ctk.CTkLabel(
             card,
-            text="CHANGE ARRIVAL AIRPORT",
+            text="CHANGE DEPARTURE AIRPORT" if is_dep else "CHANGE ARRIVAL AIRPORT",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=cam["accent"],
         ).pack(anchor="w", padx=16, pady=(14, 4))
 
-        sub_txt = (
-            f"Current arrival: {cur_arr}. Enter a new destination ICAO or select an alternate below."
-            if cur_arr
-            else "Enter a destination ICAO to compute active runway, stand assignment, and taxi route."
-        )
+        if is_dep:
+            sub_txt = (
+                f"Current departure: {cur_icao}. Enter a new departure airport ICAO code below."
+                if cur_icao
+                else "Enter a departure ICAO to compute active runway, stand assignment, and taxi route."
+            )
+        else:
+            sub_txt = (
+                f"Current arrival: {cur_icao}. Enter a new destination ICAO or select an alternate below."
+                if cur_icao
+                else "Enter a destination ICAO to compute active runway, stand assignment, and taxi route."
+            )
         ctk.CTkLabel(
             card,
             text=sub_txt,
@@ -7304,14 +7954,14 @@ class GUIApp(ctk.CTk):
         inp_row.pack(fill="x", padx=16, pady=(0, 10))
         ctk.CTkLabel(
             inp_row,
-            text="Airport ICAO:",
+            text="Departure ICAO:" if is_dep else "Arrival ICAO:",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color="#CBD5E1",
         ).pack(side="left", padx=(0, 10))
 
         icao_entry = ctk.CTkEntry(
             inp_row,
-            placeholder_text="e.g. LFBO",
+            placeholder_text="e.g. LFPG" if is_dep else "e.g. LFBO",
             height=32,
             border_width=0,
             fg_color="#1E293B",
@@ -7327,54 +7977,32 @@ class GUIApp(ctk.CTk):
                 icao_entry.focus_set()
                 return
             _close_dlg()
-            if clean_v == cur_arr:
-                self.switch_phase("arrival", manual=True)
+            if clean_v == cur_icao and cur_icao:
+                self.switch_phase(target_phase, manual=True)
                 return
-            self.change_arrival_airport_ui(clean_v)
+            self.change_phase_airport_ui(target_phase, clean_v)
 
-        for alt_item in sb_alts:
-            alt_ic = str(alt_item.get("icao") or "").upper()
-            alt_nm = str(alt_item.get("name") or "").strip()
-            alt_rwy = str(alt_item.get("plan_rwy") or "").upper()
-            btn_lbl = f"SimBrief Alternate: {alt_ic}" + (f" ({alt_nm})" if alt_nm and alt_nm.upper() != alt_ic else "")
-            if len(btn_lbl) > 46:
-                btn_lbl = f"SimBrief Alternate: {alt_ic}"
-            b_alt = ctk.CTkButton(
+        for q_ic, q_lbl, q_fg, q_hov, q_tip in quick_buttons:
+            b_q = ctk.CTkButton(
                 card,
-                text=btn_lbl,
-                fg_color=cam["s2"],
-                hover_color=cam["s1"],
+                text=q_lbl,
+                fg_color=q_fg,
+                hover_color=q_hov,
                 border_width=0,
                 font=ctk.CTkFont(size=12, weight="bold"),
                 height=32,
-                command=lambda ic=alt_ic: _submit_icao(ic),
+                command=lambda ic=q_ic: _submit_icao(ic),
             )
-            b_alt.pack(fill="x", padx=16, pady=(0, 6))
-            Tooltip(
-                b_alt,
-                f"Switch arrival to SimBrief Alternate {alt_ic}" + (f" (Planned RWY {alt_rwy})" if alt_rwy else ""),
-            )
-
-        if show_revert_sched:
-            b_sched = ctk.CTkButton(
-                card,
-                text=f"Scheduled Arrival: {sched_arr}",
-                fg_color=cam["s3"],
-                hover_color=cam["s2"],
-                border_width=0,
-                font=ctk.CTkFont(size=12, weight="bold"),
-                height=32,
-                command=lambda ic=sched_arr: _submit_icao(ic),
-            )
-            b_sched.pack(fill="x", padx=16, pady=(0, 6))
-            Tooltip(b_sched, f"Revert arrival back to SimBrief scheduled destination {sched_arr}.")
+            b_q.pack(fill="x", padx=16, pady=(0, 6))
+            if q_tip:
+                Tooltip(b_q, q_tip)
 
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
         btn_row.pack(fill="x", padx=16, pady=(4, 12))
 
         btn_apply = ctk.CTkButton(
             btn_row,
-            text="Set Arrival",
+            text="Set Departure" if is_dep else "Set Arrival",
             fg_color="#0A86C2",
             hover_color="#0A6E9E",
             border_width=0,
@@ -7823,19 +8451,31 @@ class GUIApp(ctk.CTk):
         dlg.bind("<Escape>", lambda e: _close_changelog())
         self.after(60, btn_close.focus_set)
 
+    def change_departure_airport_ui(self, target_icao, silent_bg=False):
+        self.change_phase_airport_ui("departure", target_icao, silent_bg=silent_bg)
+
     def change_arrival_airport_ui(self, target_icao, silent_bg=False):
+        self.change_phase_airport_ui("arrival", target_icao, silent_bg=silent_bg)
+
+    def change_phase_airport_ui(self, phase, target_icao, silent_bg=False):
         if getattr(self, "_is_importing_ofp", False):
             return
-        arr_u = re.sub(r"[^A-Z0-9]", "", str(target_icao or "").strip().upper())[:4]
-        if len(arr_u) < 3:
+        target_phase = "departure" if str(phase or "").strip().lower() == "departure" else "arrival"
+        is_dep = (target_phase == "departure")
+        icao_u = re.sub(r"[^A-Z0-9]", "", str(target_icao or "").strip().upper())[:4]
+        if len(icao_u) < 3:
+            return
+        if is_dep and self.last_flight_data and bool(self.last_flight_data.get("is_airborne", False)):
+            self._show_airborne_departure_locked_toast()
             return
 
+        phase_title = "Departure" if is_dep else "Arrival"
         quiet_mode = bool(silent_bg or self._is_cockpit_popup_suppressed() or getattr(self, "_silent_hidden_mode", False))
         self._is_importing_ofp = True
-        self._current_import_step_msg = f"Loading Arrival Airport ({arr_u})..."
+        self._current_import_step_msg = f"Loading {phase_title} Airport ({icao_u})..."
         if not quiet_mode:
             self.show_main_view()
-        self.btn_import.configure(text=f"Loading {arr_u}...", state="disabled")
+        self.btn_import.configure(text=f"Loading {icao_u}...", state="disabled")
 
         self._last_clearance_val = None
         self._last_traffic_pills_val = None
@@ -7867,13 +8507,16 @@ class GUIApp(ctk.CTk):
 
         def _worker():
             try:
-                self.backend.change_arrival_airport(arr_u, progress_callback=_on_progress)
+                if is_dep:
+                    self.backend.change_departure_airport(icao_u, progress_callback=_on_progress)
+                else:
+                    self.backend.change_arrival_airport(icao_u, progress_callback=_on_progress)
                 dyn_result = self.backend.get_dynamic_flight_data()
                 def _on_ok():
                     self._is_importing_ofp = False
                     self._startup_init_running = False
                     self.user_manual_phase_override = True
-                    self.active_phase = "arrival"
+                    self.active_phase = target_phase
                     self.last_flight_data = dyn_result
                     self._last_clearance_val = None
                     self._last_traffic_pills_val = None
@@ -7895,7 +8538,7 @@ class GUIApp(ctk.CTk):
                     if self.last_flight_data:
                         self._last_rendered_signature = None
                         self.render_results(self.last_flight_data, preserve_camera=True)
-                    messagebox.showerror("Arrival Airport Error", err_str)
+                    messagebox.showerror(f"{phase_title} Airport Error", err_str)
                     self.btn_import.configure(text="Import SimBrief", state="normal")
                 self.after(0, _on_err)
 
@@ -8222,7 +8865,7 @@ class GUIApp(ctk.CTk):
         else:
             _apply_change()
 
-    def _on_taxiway_selected(self, twy_ref=None, phase=None, action=None, remove_twy=None):
+    def _on_taxiway_selected(self, twy_ref=None, phase=None, action=None, remove_twy=None, remove_idx=None):
         if not self.last_flight_data or not hasattr(self, "backend") or not self.backend:
             return
         target_phase = phase or self.active_phase
@@ -8230,7 +8873,8 @@ class GUIApp(ctk.CTk):
             target_phase,
             action=action,
             toggle_twy=twy_ref,
-            remove_twy=remove_twy
+            remove_twy=remove_twy,
+            remove_idx=remove_idx,
         )
         self.last_flight_data = self.backend.get_dynamic_flight_data()
         self._last_rendered_signature = None
@@ -8431,29 +9075,62 @@ class GUIApp(ctk.CTk):
         list_frame = ctk.CTkScrollableFrame(card, fg_color="#0B1120", corner_radius=8, border_width=0)
         list_frame.pack(fill="both", expand=True, padx=16, pady=(0, 12))
 
-        # Collect stands from both backend airport database (includes all MSFS/GSX gates) and chart_data
+        # Collect 100% of stands from both backend airport databases (live MSFS BGL / multi-layer BGL / GSX) and chart_data
         stand_dict = {}
+        stand_display_map = {}
         try:
             if hasattr(self, "backend") and self.backend:
-                apt_db = (
-                    (getattr(self.backend, "coherent_airports", None) or {}).get(icao)
-                    or (getattr(self.backend, "data", None) or {}).get(icao)
-                    or (getattr(self.backend, "builtin_data", None) or {}).get(icao)
-                    or {}
+                db_sources = (
+                    (getattr(self.backend, "coherent_airports", None) or {}).get(icao),
+                    (getattr(self.backend, "data", None) or {}).get(icao),
+                    (getattr(self.backend, "_msfs_live_bgl_data", None) or {}).get(icao),
+                    (getattr(self.backend, "builtin_data", None) or {}).get(icao),
                 )
-                db_terms = apt_db.get("terminals") or {}
-                for g_ref, als in (apt_db.get("gates") or {}).items():
-                    g_clean = str(g_ref or "").strip()
-                    if not g_clean:
+                for apt_db in db_sources:
+                    if not isinstance(apt_db, dict):
                         continue
-                    key_u = g_clean.replace(" ", "").upper()
-                    t_name = _clean_terminal_label(db_terms.get(g_clean) or "")
-                    stand_dict[key_u] = [g_clean, t_name, list(als) if isinstance(als, (list, tuple)) else []]
+                    for al_k, g_list in apt_db.items():
+                        if not isinstance(g_list, (list, tuple)):
+                            continue
+                        al_u = str(al_k or "").strip().upper()
+                        for gm in g_list:
+                            if not isinstance(gm, dict):
+                                continue
+                            g_ref = str(gm.get("msfs_stand") or gm.get("name") or "").strip()
+                            if not g_ref:
+                                continue
+                            key_u = g_ref.replace(" ", "").upper()
+                            t_name = _clean_terminal_label(gm.get("terminal") or "")
+                            if not t_name:
+                                if gm.get("is_military"):
+                                    t_name = "Military Apron (Mil)"
+                                elif gm.get("is_cargo"):
+                                    t_name = "Cargo Apron"
+                                elif gm.get("is_ga"):
+                                    t_name = "General Aviation Apron"
+                            als_g = [str(a).strip().upper() for a in (gm.get("airlines") or []) if a and str(a).strip().upper() not in ("", "ANY", "NONE")]
+                            if al_u and al_u not in ("ANY", "NONE") and al_u not in als_g:
+                                als_g.append(al_u)
+                            if gm.get("is_military") and "MIL" not in als_g:
+                                als_g.insert(0, "MIL")
+                            al_alias = str(gm.get("gsx_alias") or gm.get("gate_alias") or "").strip()
+                            disp_lbl = f"{g_ref} ({al_alias})" if (al_alias and al_alias.upper() != g_ref.upper()) else g_ref
+                            if key_u in stand_dict:
+                                if t_name and not stand_dict[key_u][1]:
+                                    stand_dict[key_u][1] = t_name
+                                for ac in als_g:
+                                    if ac not in stand_dict[key_u][2]:
+                                        stand_dict[key_u][2].append(ac)
+                                if "(" in disp_lbl and "(" not in stand_display_map.get(key_u, ""):
+                                    stand_display_map[key_u] = disp_lbl
+                            else:
+                                stand_dict[key_u] = [g_ref, t_name, als_g]
+                                stand_display_map[key_u] = disp_lbl
         except Exception:
             pass
 
         for st in stands_raw:
-            s_ref = str(st.get("ref") or "").strip()
+            s_ref = str(st.get("msfs_stand") or st.get("ref") or "").strip()
             if not s_ref:
                 continue
             key_u = s_ref.replace(" ", "").upper()
@@ -8463,16 +9140,22 @@ class GUIApp(ctk.CTk):
                     st_term = "Military Apron (Mil)"
                 elif st.get("is_cargo"):
                     st_term = "Cargo Apron"
+                elif st.get("is_ga"):
+                    st_term = "General Aviation Apron"
             st_als = list(st.get("airlines") or [])
             if st.get("is_military") and "MIL" not in [str(x).upper() for x in st_als]:
                 st_als.insert(0, "MIL")
+            st_disp = str(st.get("display_label") or s_ref).strip()
             if key_u in stand_dict:
                 if st_term and not stand_dict[key_u][1]:
                     stand_dict[key_u][1] = st_term
                 if st_als and not stand_dict[key_u][2]:
                     stand_dict[key_u][2] = list(st_als)
+                if "(" in st_disp and "(" not in stand_display_map.get(key_u, ""):
+                    stand_display_map[key_u] = st_disp
             else:
                 stand_dict[key_u] = [s_ref, st_term, list(st_als)]
+                stand_display_map[key_u] = st_disp
 
         stand_items = [(v[0], v[1], v[2]) for v in stand_dict.values()]
 
@@ -8550,8 +9233,8 @@ class GUIApp(ctk.CTk):
                 command=lambda r=s_ref: _apply_choice(r, reposition=True)
             ).pack(side="right", padx=(0, 4), pady=5)
 
-            s_disp = _compact_gate_label(s_ref)
-            parts = [f"Gate {s_disp}"]
+            s_disp = stand_display_map.get(s_ref.replace(" ", "").upper()) or _compact_gate_label(s_ref)
+            parts = [f"Stand {s_disp}"]
             if st_term:
                 parts.append(st_term)
             if st_als:
@@ -8600,9 +9283,17 @@ class GUIApp(ctk.CTk):
                 shown = 0
                 for s_ref, st_term, st_als in stand_items:
                     s_comp = s_ref.replace(" ", "").upper()
+                    s_disp_comp = str(stand_display_map.get(s_comp) or "").replace(" ", "").upper()
                     t_comp = st_term.replace(" ", "").upper()
                     al_comp = ",".join(st_als).upper()
-                    if q_compact not in s_comp and q_compact not in t_comp and q_compact not in al_comp and q not in f"GATE {s_ref.upper()}":
+                    if (
+                        q_compact not in s_comp
+                        and q_compact not in s_disp_comp
+                        and q_compact not in t_comp
+                        and q_compact not in al_comp
+                        and q not in f"STAND {s_ref.upper()}"
+                        and q not in f"GATE {s_ref.upper()}"
+                    ):
                         continue
                     _render_stand_row(list_frame, s_ref, st_term, st_als)
                     shown += 1
@@ -8712,43 +9403,85 @@ class GUIApp(ctk.CTk):
 
         saved_sb_w = int(self.config.settings.get("sidebar_width", 356) or 356)
         self._sidebar_width = max(340, min(780, saved_sb_w))
+        self._sidebar_collapsed = bool(self.config.settings.get("sidebar_collapsed", False))
 
         self.results_frame.grid_rowconfigure(0, weight=1)
-        self.results_frame.grid_columnconfigure(0, weight=0, minsize=self._sidebar_width + 10)
+        self.results_frame.grid_columnconfigure(0, weight=0, minsize=16 if self._sidebar_collapsed else (self._sidebar_width + 14))
         self.results_frame.grid_columnconfigure(1, weight=1)
 
-        sidebar_outer = ctk.CTkFrame(self.results_frame, width=self._sidebar_width + 10, fg_color="transparent", border_width=0)
+        sidebar_outer = ctk.CTkFrame(self.results_frame, width=16 if self._sidebar_collapsed else (self._sidebar_width + 14), fg_color="transparent", border_width=0)
         sidebar_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 2), pady=0)
         sidebar_outer.grid_propagate(False)
         sidebar_outer.pack_propagate(False)
         self._sidebar_outer = sidebar_outer
 
         sidebar = ctk.CTkFrame(sidebar_outer, width=self._sidebar_width, fg_color="transparent", border_width=0)
-        sidebar.pack(side="left", fill="both", expand=True, padx=0, pady=0)
+        if not self._sidebar_collapsed:
+            sidebar.pack(side="left", fill="both", expand=True, padx=0, pady=0)
         sidebar.pack_propagate(False)
         self.sidebar_frame = sidebar
 
-        # Vertical Draggable Splitter Handle between Left Sidebar and Map
-        sash = ctk.CTkFrame(sidebar_outer, width=10, fg_color="transparent", corner_radius=4, cursor="sb_h_double_arrow")
+        # Vertical Draggable Splitter + Grey Triangular Collapse/Expand Toggle (no grip bar)
+        sash = ctk.CTkFrame(
+            sidebar_outer, width=14, fg_color="transparent", corner_radius=4,
+            cursor="arrow" if self._sidebar_collapsed else "sb_h_double_arrow"
+        )
         sash.pack(side="right", fill="y", padx=(2, 0), pady=0)
         sash.pack_propagate(False)
-        sash_grip = ctk.CTkFrame(sash, width=4, height=64, fg_color="#2B303B", corner_radius=2, cursor="sb_h_double_arrow")
-        sash_grip.place(relx=0.5, rely=0.5, anchor="center")
+        self._sidebar_sash = sash
+        self._sidebar_sash_grip = None
         Tooltip(sash, "Drag left or right to resize the left panel — cards & pills reflow automatically")
 
-        def _on_sash_enter(e):
-            sash_grip.configure(fg_color="#38BDF8")
+        dpi_sc = _get_tk_dpi_scale(self)
+        tog_w = max(14, int(round(14 * dpi_sc)))
+        tog_h = max(36, int(round(36 * dpi_sc)))
+        sash_toggle_cv = tk.Canvas(
+            sash, width=tog_w, height=tog_h, bg="#121418",
+            highlightthickness=0, bd=0, cursor="hand2"
+        )
+        sash_toggle_cv.place(relx=0.5, rely=0.5, anchor="center")
+        self._sidebar_toggle_cv = sash_toggle_cv
+        self._sidebar_toggle_tip = Tooltip(
+            sash_toggle_cv,
+            "Show left info panel" if self._sidebar_collapsed else "Hide left panel (Full-Width Map)"
+        )
 
-        def _on_sash_leave(e):
-            if not getattr(self, "_sash_dragging", False):
-                sash_grip.configure(fg_color="#2B303B")
+        def _draw_toggle_triangle(hover=False):
+            if not sash_toggle_cv.winfo_exists():
+                return
+            sash_toggle_cv.delete("all")
+            sc_cur = _get_tk_dpi_scale(self)
+            cw = max(14, int(round(14 * sc_cur)))
+            ch = max(36, int(round(36 * sc_cur)))
+            if sash_toggle_cv.winfo_reqwidth() != cw or sash_toggle_cv.winfo_reqheight() != ch:
+                sash_toggle_cv.configure(width=cw, height=ch)
+            fill_col = "#CBD5E1" if hover else "#64748B"
+            cx_t = cw * 0.5
+            cy_t = ch * 0.5
+            hw = 4.2 * sc_cur
+            hh = 6.2 * sc_cur
+            if getattr(self, "_sidebar_collapsed", False):
+                # Point right (▶) to expand sidebar
+                pts_tri = [cx_t - hw * 0.85, cy_t - hh, cx_t + hw * 0.95, cy_t, cx_t - hw * 0.85, cy_t + hh]
+            else:
+                # Point left (◀) to collapse sidebar
+                pts_tri = [cx_t + hw * 0.85, cy_t - hh, cx_t - hw * 0.95, cy_t, cx_t + hw * 0.85, cy_t + hh]
+            sash_toggle_cv.create_polygon(pts_tri, fill=fill_col, outline=fill_col, smooth=False)
+
+        self._draw_sidebar_toggle_triangle = _draw_toggle_triangle
+        _draw_toggle_triangle(False)
+
+        sash_toggle_cv.bind("<Enter>", lambda e: _draw_toggle_triangle(True))
+        sash_toggle_cv.bind("<Leave>", lambda e: _draw_toggle_triangle(False))
+        sash_toggle_cv.bind("<ButtonRelease-1>", lambda e: self.toggle_sidebar_collapsed())
 
         def _on_sash_press(e):
+            if getattr(self, "_sidebar_collapsed", False):
+                return
             self._sash_dragging = True
             self._sash_start_x = e.x_root
             self._sash_start_w = getattr(self, "_sidebar_width", 356)
             self._last_sash_ts = 0.0
-            sash_grip.configure(fg_color="#38BDF8")
 
         def _on_sash_motion(e):
             if not getattr(self, "_sash_dragging", False):
@@ -8757,9 +9490,10 @@ class GUIApp(ctk.CTk):
             if (now_t - getattr(self, "_last_sash_ts", 0.0)) < 0.015:
                 return
             dx = e.x_root - getattr(self, "_sash_start_x", e.x_root)
-            tot_w = max(800, self.results_frame.winfo_width())
-            max_allowed = max(420, int(tot_w * 0.65))
-            new_w = max(340, min(max_allowed, self._sash_start_w + dx))
+            tot_w = max(500, self.results_frame.winfo_width())
+            max_allowed = max(340, int(tot_w * 0.58))
+            min_sb = 280 if tot_w < 920 else 340
+            new_w = max(min_sb, min(max_allowed, self._sash_start_w + dx))
             if abs(new_w - getattr(self, "_sidebar_width", 356)) >= 3:
                 self._last_sash_ts = now_t
                 self._apply_sidebar_width(new_w, is_dragging=True)
@@ -8767,11 +9501,11 @@ class GUIApp(ctk.CTk):
         def _on_sash_release(e):
             if getattr(self, "_sash_dragging", False):
                 self._sash_dragging = False
-                sash_grip.configure(fg_color="#2B303B")
                 dx = e.x_root - getattr(self, "_sash_start_x", e.x_root)
-                tot_w = max(800, self.results_frame.winfo_width())
-                max_allowed = max(420, int(tot_w * 0.65))
-                new_w = max(340, min(max_allowed, self._sash_start_w + dx))
+                tot_w = max(500, self.results_frame.winfo_width())
+                max_allowed = max(340, int(tot_w * 0.58))
+                min_sb = 280 if tot_w < 920 else 340
+                new_w = max(min_sb, min(max_allowed, self._sash_start_w + dx))
                 self._apply_sidebar_width(new_w, is_dragging=False)
                 if hasattr(self, "vector_chart") and self.vector_chart and self.vector_chart.winfo_exists():
                     if getattr(self.vector_chart, "_resize_redraw_after_id", None) is not None:
@@ -8787,12 +9521,9 @@ class GUIApp(ctk.CTk):
                 except Exception:
                     pass
 
-        for sw in (sash, sash_grip):
-            sw.bind("<Enter>", _on_sash_enter)
-            sw.bind("<Leave>", _on_sash_leave)
-            sw.bind("<ButtonPress-1>", _on_sash_press)
-            sw.bind("<B1-Motion>", _on_sash_motion)
-            sw.bind("<ButtonRelease-1>", _on_sash_release)
+        sash.bind("<ButtonPress-1>", _on_sash_press)
+        sash.bind("<B1-Motion>", _on_sash_motion)
+        sash.bind("<ButtonRelease-1>", _on_sash_release)
 
         # Card 1: Airport & Assigned Stand Hero Card (Borderless)
         gate_card = ctk.CTkFrame(sidebar, fg_color="#1B1E24", corner_radius=12, border_width=0)
@@ -8807,7 +9538,7 @@ class GUIApp(ctk.CTk):
         self._sb_icao_title_lbl.pack(fill="x", padx=10, pady=(16, 4))
         self._sb_icao_title_lbl.bind(
             "<Button-1>",
-            lambda e: self._open_change_arrival_modal() if self.active_phase == "arrival" else None
+            lambda e: self._on_active_airport_header_click()
         )
         self._sb_icao_title_tip = Tooltip(self._sb_icao_title_lbl, "")
 
@@ -8834,6 +9565,16 @@ class GUIApp(ctk.CTk):
         self._sb_gate_pill_lbl.pack(anchor="center", pady=(4, 18))
         self._sb_gate_pill_lbl.bind("<Button-1>", lambda e: self._open_manual_stand_picker_modal())
         Tooltip(self._sb_gate_pill_lbl, "Click to manually select another stand (or click any stand directly on the chart)")
+
+        # Distinct GSX Gate Alias sub-badge (visible directly below hero badge when GSX alias differs from MSFS stand)
+        self._sb_gate_alias_lbl = ctk.CTkLabel(
+            gate_card, text="",
+            fg_color="#2B303B", text_color="#E2E8F0", corner_radius=6,
+            padx=12, pady=3, font=ctk.CTkFont(size=12, weight="bold"),
+            cursor="hand2"
+        )
+        self._sb_gate_alias_lbl.bind("<Button-1>", lambda e: self._open_manual_stand_picker_modal())
+        Tooltip(self._sb_gate_alias_lbl, "GSX / scenery gate alias mapped to this MSFS World Map stand")
 
         # 2x2 Grid under the Gate Pill for the sub-pills
         self._sb_pills_grid = ctk.CTkFrame(gate_card, fg_color="transparent", border_width=0)
@@ -8913,6 +9654,59 @@ class GUIApp(ctk.CTk):
         self._sb_gsx_tip = Tooltip(self._sb_gsx_pill, "Click to manually sync GSX Pro with the arrival stand")
         self._sb_gsx_tip.bind_child(self._sb_gsx_lbl)
 
+        # Flat GSX Profile Generator strip inside Card 1
+        self._sb_gsx_prof_box = ctk.CTkFrame(
+            gate_card, fg_color="#15181E", corner_radius=8, border_width=0
+        )
+        self._sb_gsx_prof_box.pack(fill="x", padx=14, pady=(0, 12))
+
+        self._sb_gsx_prof_status_lbl = ctk.CTkLabel(
+            self._sb_gsx_prof_box,
+            text="No GSX profile",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#94A3B8",
+            anchor="w"
+        )
+        self._sb_gsx_prof_status_lbl.pack(fill="x", padx=10, pady=(7, 5))
+
+        self._sb_gsx_prof_btns_row = ctk.CTkFrame(self._sb_gsx_prof_box, fg_color="transparent", border_width=0)
+        self._sb_gsx_prof_btns_row.pack(fill="x", padx=10, pady=(0, 8))
+
+        self._btn_sb_gen_gsx = ctk.CTkButton(
+            self._sb_gsx_prof_btns_row,
+            text="Generate GSX Profile",
+            height=26,
+            corner_radius=6,
+            fg_color="#2B303B",
+            hover_color="#383E4C",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_click_generate_gsx_profile
+        )
+        self._btn_sb_gen_gsx.pack(side="left", fill="x", expand=True)
+        self._sb_gen_gsx_tip = Tooltip(
+            self._btn_sb_gen_gsx,
+            "Generate paired gatefinder_<ICAO>.ini and .py GSX profile with real gate names, terminals, airlines and safe wingspans."
+        )
+
+        self._btn_sb_restore_gsx = ctk.CTkButton(
+            self._sb_gsx_prof_btns_row,
+            text="Restore Original Profile",
+            height=26,
+            corner_radius=6,
+            fg_color="#374151",
+            hover_color="#4B5563",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_click_restore_gsx_profile
+        )
+        self._sb_restore_gsx_tip = Tooltip(
+            self._btn_sb_restore_gsx,
+            "Delete GateFinder's generated .ini/.py and restore your original backed-up GSX profile."
+        )
+
         # Card 2: ATC Taxi Clearance & Flight Status Card (Borderless, hugs content height)
         route_card = ctk.CTkFrame(sidebar, fg_color="#1B1E24", corner_radius=12, border_width=0)
         route_card.pack(fill="x", expand=False, pady=(0, 10))
@@ -8985,10 +9779,16 @@ class GUIApp(ctk.CTk):
             fg_color="transparent",
             border_width=0,
             corner_radius=0,
-            scrollbar_button_color="#2B303B",
-            scrollbar_button_hover_color="#578DA8"
+            scrollbar_button_color="#1B1E24",
+            scrollbar_button_hover_color="#2B303B"
         )
-        self.traffic_pills_frame.pack(fill="both", expand=True, padx=(10, 4), pady=(0, 10))
+        try:
+            if hasattr(self.traffic_pills_frame, "_scrollbar") and self.traffic_pills_frame._scrollbar:
+                self.traffic_pills_frame._scrollbar.configure(width=0)
+                self.traffic_pills_frame._scrollbar.grid_remove()
+        except Exception:
+            pass
+        self.traffic_pills_frame.pack(fill="both", expand=True, padx=(10, 10), pady=(0, 10))
 
         def _on_sidebar_height_configure(event=None):
             try:
@@ -9007,7 +9807,9 @@ class GUIApp(ctk.CTk):
                     if self._sb_city_lbl.winfo_ismapped():
                         self._sb_city_lbl.pack_configure(pady=(0, 6))
                     self._sb_gate_pill_lbl.pack_configure(pady=(2, 8))
-                    self._sb_pills_grid.pack_configure(pady=(0, 8))
+                    self._sb_pills_grid.pack_configure(pady=(0, 6))
+                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_exists():
+                        self._sb_gsx_prof_box.pack_configure(pady=(0, 8))
                     self._sb_clearance_hdr_row.pack_configure(pady=(8, 6))
                     self.clearance_pills_frame.pack_configure(pady=(0, 8))
                     self._sb_traffic_hdr_lbl.pack_configure(pady=(8, 4))
@@ -9018,7 +9820,9 @@ class GUIApp(ctk.CTk):
                     if self._sb_city_lbl.winfo_ismapped():
                         self._sb_city_lbl.pack_configure(pady=(0, 14))
                     self._sb_gate_pill_lbl.pack_configure(pady=(4, 18))
-                    self._sb_pills_grid.pack_configure(pady=(0, 14))
+                    self._sb_pills_grid.pack_configure(pady=(0, 10))
+                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_exists():
+                        self._sb_gsx_prof_box.pack_configure(pady=(0, 12))
                     self._sb_clearance_hdr_row.pack_configure(pady=(12, 8))
                     self.clearance_pills_frame.pack_configure(pady=(0, 12))
                     self._sb_traffic_hdr_lbl.pack_configure(pady=(12, 6))
@@ -9027,12 +9831,460 @@ class GUIApp(ctk.CTk):
 
         sidebar.bind("<Configure>", _on_sidebar_height_configure, add="+")
 
+    def _get_active_airport_icao(self):
+        lfd = getattr(self, "last_flight_data", None) or {}
+        apt = lfd.get(self.active_phase) or {}
+        return str(apt.get("icao") or "").strip().upper()
+
+    def _update_sidebar_gsx_profile_strip(self, airport_data=None):
+        try:
+            box = getattr(self, "_sb_gsx_prof_box", None)
+            if not box or not box.winfo_exists():
+                return
+            apt = airport_data if isinstance(airport_data, dict) else ((getattr(self, "last_flight_data", None) or {}).get(self.active_phase) or {})
+            icao = str(apt.get("icao") or "").strip().upper()
+            st = apt.get("gsx_profile_status")
+            if not isinstance(st, dict) or str(st.get("icao") or "").upper() != icao:
+                st = self.backend.get_gsx_profile_status(icao) if (icao and self.backend) else {}
+
+            busy_icao = getattr(self, "_gsx_gen_busy_icao", "")
+            is_busy = bool(busy_icao and busy_icao == icao)
+            status_code = str(st.get("status_code") or "none")
+            status_label = str(st.get("status_label") or "No GSX profile")
+            has_backup = bool(st.get("has_backup"))
+            has_gf = bool(st.get("has_gatefinder_profile"))
+            is_handcrafted = bool(st.get("is_handcrafted"))
+            custom_files = tuple(st.get("custom_files") or ())
+            backup_files = tuple(st.get("backup_files") or ())
+
+            override_msg = getattr(self, "_gsx_prof_feedback_msg", None)
+            if override_msg and override_msg[0] == icao and time.time() < override_msg[3]:
+                disp_txt = override_msg[1]
+                disp_col = override_msg[2]
+            else:
+                disp_txt = status_label
+                if status_code in ("gatefinder", "both"):
+                    disp_col = "#4ADE80"
+                elif status_code in ("custom", "handcrafted"):
+                    disp_col = "#CBD5E1"
+                else:
+                    disp_col = "#94A3B8"
+
+            sig = (icao, status_code, disp_txt, disp_col, has_backup, has_gf, is_handcrafted, is_busy, custom_files, backup_files)
+            if getattr(self, "_last_sb_gsx_prof_sig", None) == sig:
+                return
+            self._last_sb_gsx_prof_sig = sig
+
+            self._sb_gsx_prof_status_lbl.configure(text=disp_txt, text_color=disp_col)
+
+            if is_busy:
+                self._btn_sb_gen_gsx.configure(state="disabled", text="Generating...", fg_color="#2B303B")
+            else:
+                if has_gf:
+                    gen_txt = "Regenerate GSX"
+                elif status_code == "handcrafted":
+                    gen_txt = "Force Generate GSX"
+                else:
+                    gen_txt = "Generate GSX Profile"
+                gen_bg = "#2B303B" if (has_gf or status_code in ("custom", "handcrafted")) else "#0A86C2"
+                gen_hv = "#383E4C" if (has_gf or status_code in ("custom", "handcrafted")) else "#086B9C"
+                self._btn_sb_gen_gsx.configure(
+                    state="normal" if icao else "disabled",
+                    text=gen_txt,
+                    fg_color=gen_bg,
+                    hover_color=gen_hv
+                )
+
+            if has_backup and not is_busy:
+                self._btn_sb_restore_gsx.configure(state="normal")
+                if not self._btn_sb_restore_gsx.winfo_ismapped():
+                    self._btn_sb_restore_gsx.pack(side="left", fill="x", expand=True, padx=(6, 0))
+            else:
+                if self._btn_sb_restore_gsx.winfo_ismapped():
+                    self._btn_sb_restore_gsx.pack_forget()
+
+            if status_code == "handcrafted":
+                self._sb_gen_gsx_tip.text = (
+                    f"{icao} is an Asobo / Microsoft handcrafted airport (skipped by default so GSX Pro native jetway replacements work cleanly). "
+                    f"Click only if you deliberately want to force-generate a GateFinder profile."
+                )
+            elif custom_files:
+                self._sb_gen_gsx_tip.text = (
+                    f"Existing custom GSX files detected for {icao}: {', '.join(custom_files)}. "
+                    f"You will be asked to back them up safely to _GateFinder_Backup\\{icao}\\ before generating."
+                )
+            else:
+                self._sb_gen_gsx_tip.text = (
+                    f"Generate paired gatefinder_{icao}.ini and gatefinder_{icao}.py with real gate names, terminals, airlines and safe wingspans."
+                )
+            if backup_files:
+                self._sb_restore_gsx_tip.text = (
+                    f"Delete gatefinder_{icao}.ini/.py and restore original files: {', '.join(backup_files)}."
+                )
+        except Exception:
+            pass
+
+    def _show_gsx_backup_confirm_dialog(self, icao, custom_files, on_confirm):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(f"Backup Existing GSX Profile ({icao})")
+        dlg.configure(fg_color="#161920")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        w, h = 460, 260
+        try:
+            self.update_idletasks()
+            px = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            py = self.winfo_rooty() + (self.winfo_height() - h) // 2
+            dlg.geometry(f"{w}x{h}+{max(40, px)}+{max(40, py)}")
+        except Exception:
+            dlg.geometry(f"{w}x{h}")
+
+        card = ctk.CTkFrame(dlg, fg_color="#1B1E24", corner_radius=10, border_width=0)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        ctk.CTkLabel(
+            card,
+            text=f"EXISTING GSX PROFILE DETECTED ({icao})",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color="#38BDF8",
+            anchor="w"
+        ).pack(fill="x", padx=16, pady=(14, 8))
+
+        files_preview = ", ".join(custom_files[:4])
+        if len(custom_files) > 4:
+            files_preview += f" (+{len(custom_files) - 4} more)"
+
+        body_txt = (
+            f"Found existing profile files for {icao}:\n"
+            f"{files_preview}\n\n"
+            f"GateFinder will safely move these .ini and .py files into:\n"
+            f"_GateFinder_Backup\\{icao}\\\n"
+            f"before creating gatefinder_{icao}.ini and gatefinder_{icao}.py.\n"
+            f"You can restore them in one click at any time."
+        )
+        ctk.CTkLabel(
+            card,
+            text=body_txt,
+            font=ctk.CTkFont(size=12),
+            text_color="#E2E8F0",
+            justify="left",
+            anchor="w",
+            wraplength=395
+        ).pack(fill="x", padx=16, pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(0, 14))
+
+        def _do_cancel():
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        def _do_confirm():
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            if on_confirm:
+                on_confirm()
+
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            height=30,
+            corner_radius=6,
+            fg_color="#2B303B",
+            hover_color="#383E4C",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=_do_cancel
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Backup & Generate",
+            height=30,
+            corner_radius=6,
+            fg_color="#0A86C2",
+            hover_color="#086B9C",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=_do_confirm
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    def _show_gsx_handcrafted_confirm_dialog(self, icao, on_confirm):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(f"Handcrafted Airport Warning ({icao})")
+        dlg.configure(fg_color="#161920")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        w, h = 460, 240
+        try:
+            self.update_idletasks()
+            px = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            py = self.winfo_rooty() + (self.winfo_height() - h) // 2
+            dlg.geometry(f"{w}x{h}+{max(40, px)}+{max(40, py)}")
+        except Exception:
+            dlg.geometry(f"{w}x{h}")
+
+        card = ctk.CTkFrame(dlg, fg_color="#1B1E24", corner_radius=10, border_width=0)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        ctk.CTkLabel(
+            card,
+            text=f"ASOBO / MICROSOFT HANDCRAFTED AIRPORT ({icao})",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color="#38BDF8",
+            anchor="w"
+        ).pack(fill="x", padx=16, pady=(14, 8))
+
+        body_txt = (
+            f"{icao} is detected as a handcrafted Asobo / Microsoft airport.\n\n"
+            f"Generating a GateFinder GSX profile on handcrafted airports can conflict with "
+            f"GSX Pro native jetway replacements and hide terminal jetways.\n\n"
+            f"Are you sure you want to force-generate gatefinder_{icao}.ini + .py?"
+        )
+        ctk.CTkLabel(
+            card,
+            text=body_txt,
+            font=ctk.CTkFont(size=12),
+            text_color="#E2E8F0",
+            justify="left",
+            anchor="w",
+            wraplength=395
+        ).pack(fill="x", padx=16, pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(0, 14))
+
+        def _do_cancel():
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        def _do_confirm():
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            if on_confirm:
+                on_confirm()
+
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            height=30,
+            corner_radius=6,
+            fg_color="#2B303B",
+            hover_color="#383E4C",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=_do_cancel
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        ctk.CTkButton(
+            btn_row,
+            text="Force Generate",
+            height=30,
+            corner_radius=6,
+            fg_color="#0A86C2",
+            hover_color="#086B9C",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=_do_confirm
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    def _on_click_generate_gsx_profile(self):
+        icao = self._get_active_airport_icao()
+        if not icao or not self.backend:
+            return
+        if getattr(self, "_gsx_gen_busy_icao", ""):
+            return
+        st = self.backend.get_gsx_profile_status(icao, force_refresh=True)
+
+        def _proceed_after_hc(force_hc=False):
+            if st.get("has_custom_profile"):
+                self._show_gsx_backup_confirm_dialog(
+                    icao,
+                    st.get("custom_files") or [],
+                    on_confirm=lambda: self._run_gsx_generate_async(icao, backup_existing=True, force_handcrafted=force_hc),
+                )
+            else:
+                self._run_gsx_generate_async(icao, backup_existing=False, force_handcrafted=force_hc)
+
+        if st.get("is_handcrafted"):
+            self._show_gsx_handcrafted_confirm_dialog(icao, on_confirm=lambda: _proceed_after_hc(force_hc=True))
+        else:
+            _proceed_after_hc(force_hc=False)
+
+    def _run_gsx_generate_async(self, icao, backup_existing=False, force_handcrafted=False):
+        self._gsx_gen_busy_icao = icao
+        self._last_sb_gsx_prof_sig = None
+        self._update_sidebar_gsx_profile_strip()
+
+        def _worker():
+            try:
+                res = self.backend.generate_gsx_profile(
+                    icao,
+                    backup_existing=backup_existing,
+                    allow_osm_fetch=True,
+                    force_handcrafted=force_handcrafted,
+                )
+            except Exception as e:
+                res = {"ok": False, "icao": icao, "error": str(e)}
+
+            def _on_done():
+                self._gsx_gen_busy_icao = ""
+                if res.get("ok"):
+                    cnt = int(res.get("stands_count") or 0)
+                    self._gsx_prof_feedback_msg = (
+                        icao,
+                        f"Active: gatefinder_{icao}.ini + .py ({cnt} stands)",
+                        "#4ADE80",
+                        time.time() + 6.0,
+                    )
+                    self._last_rendered_signature = None
+                    try:
+                        fd = self.backend.get_dynamic_flight_data()
+                        if fd:
+                            self.last_flight_data = fd
+                            self.render_results(fd, preserve_camera=True)
+                    except Exception:
+                        pass
+                else:
+                    err_s = str(res.get("error") or "Generation failed.")
+                    self._gsx_prof_feedback_msg = (icao, f"Error: {err_s[:52]}", "#F87171", time.time() + 6.0)
+                self._last_sb_gsx_prof_sig = None
+                self._update_sidebar_gsx_profile_strip()
+
+            self.after(0, _on_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_click_restore_gsx_profile(self):
+        icao = self._get_active_airport_icao()
+        if not icao or not self.backend:
+            return
+        if getattr(self, "_gsx_gen_busy_icao", ""):
+            return
+        self._gsx_gen_busy_icao = icao
+        self._last_sb_gsx_prof_sig = None
+        self._update_sidebar_gsx_profile_strip()
+
+        def _worker():
+            try:
+                res = self.backend.restore_gsx_profile(icao)
+            except Exception as e:
+                res = {"ok": False, "icao": icao, "error": str(e)}
+
+            def _on_done():
+                self._gsx_gen_busy_icao = ""
+                if res.get("ok"):
+                    self._gsx_prof_feedback_msg = (
+                        icao,
+                        f"Restored original GSX profile for {icao}",
+                        "#38BDF8",
+                        time.time() + 5.0,
+                    )
+                    self._last_rendered_signature = None
+                    try:
+                        fd = self.backend.get_dynamic_flight_data()
+                        if fd:
+                            self.last_flight_data = fd
+                            self.render_results(fd, preserve_camera=True)
+                    except Exception:
+                        pass
+                else:
+                    err_s = str(res.get("error") or "Restore failed.")
+                    self._gsx_prof_feedback_msg = (icao, f"Error: {err_s[:52]}", "#F87171", time.time() + 5.0)
+                self._last_sb_gsx_prof_sig = None
+                self._update_sidebar_gsx_profile_strip()
+
+            self.after(0, _on_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_sidebar_collapsed(self, collapsed: bool, save_cfg: bool = True):
+        self._sidebar_collapsed = bool(collapsed)
+        sash = getattr(self, "_sidebar_sash", None)
+        sash_grip = getattr(self, "_sidebar_sash_grip", None)
+        tog_cv = getattr(self, "_sidebar_toggle_cv", None)
+        sidebar = getattr(self, "sidebar_frame", None)
+        sidebar_outer = getattr(self, "_sidebar_outer", None)
+
+        if self._sidebar_collapsed:
+            if sidebar and sidebar.winfo_exists() and sidebar.winfo_ismapped():
+                sidebar.pack_forget()
+            if sash_grip and sash_grip.winfo_exists():
+                sash_grip.place_forget()
+            if sash and sash.winfo_exists():
+                sash.configure(cursor="arrow")
+            if sidebar_outer and sidebar_outer.winfo_exists():
+                sidebar_outer.configure(width=16)
+            if hasattr(self, "results_frame") and self.results_frame and self.results_frame.winfo_exists():
+                self.results_frame.grid_columnconfigure(0, weight=0, minsize=16)
+        else:
+            if sidebar_outer and sidebar_outer.winfo_exists():
+                sidebar_outer.configure(width=self._sidebar_width + 14)
+            if hasattr(self, "results_frame") and self.results_frame and self.results_frame.winfo_exists():
+                self.results_frame.grid_columnconfigure(0, weight=0, minsize=self._sidebar_width + 14)
+            if sidebar and sidebar.winfo_exists() and not sidebar.winfo_ismapped():
+                if sash and sash.winfo_exists():
+                    sidebar.pack(side="left", fill="both", expand=True, padx=0, pady=0, before=sash)
+                else:
+                    sidebar.pack(side="left", fill="both", expand=True, padx=0, pady=0)
+            if sash_grip and sash_grip.winfo_exists():
+                sash_grip.place(relx=0.5, rely=0.5, anchor="center")
+            if tog_cv and tog_cv.winfo_exists():
+                tog_cv.lift()
+            if sash and sash.winfo_exists():
+                sash.configure(cursor="sb_h_double_arrow")
+
+        if hasattr(self, "_sidebar_toggle_tip") and self._sidebar_toggle_tip:
+            self._sidebar_toggle_tip.text = (
+                "Show left info panel" if self._sidebar_collapsed else "Hide left panel (Full-Width Map)"
+            )
+        if hasattr(self, "_draw_sidebar_toggle_triangle"):
+            self._draw_sidebar_toggle_triangle(False)
+
+        if hasattr(self, "vector_chart") and self.vector_chart and self.vector_chart.winfo_exists():
+            _can_edit_hdr = (self.active_phase == "arrival") or not bool((self.last_flight_data or {}).get("is_airborne", False))
+            self.vector_chart.set_collapsed_airport_title(
+                getattr(self, "_current_apt_header_title", ""),
+                show=self._sidebar_collapsed,
+                is_arrival=(self.active_phase == "arrival"),
+                can_edit=_can_edit_hdr
+            )
+            self.after(20, self.vector_chart.redraw)
+
+        if save_cfg:
+            try:
+                self.config.settings["sidebar_collapsed"] = bool(self._sidebar_collapsed)
+                self.config.save()
+            except Exception:
+                pass
+
+    def toggle_sidebar_collapsed(self):
+        self._set_sidebar_collapsed(not bool(getattr(self, "_sidebar_collapsed", False)), save_cfg=True)
+
     def _apply_sidebar_width(self, new_w: int, is_dragging: bool = False):
         self._sidebar_width = int(new_w)
+        if getattr(self, "_sidebar_collapsed", False):
+            return
         if hasattr(self, "results_frame") and self.results_frame and self.results_frame.winfo_exists():
-            self.results_frame.grid_columnconfigure(0, weight=0, minsize=self._sidebar_width + 10)
+            self.results_frame.grid_columnconfigure(0, weight=0, minsize=self._sidebar_width + 14)
         if hasattr(self, "_sidebar_outer") and self._sidebar_outer and self._sidebar_outer.winfo_exists():
-            self._sidebar_outer.configure(width=self._sidebar_width + 10)
+            self._sidebar_outer.configure(width=self._sidebar_width + 14)
         if hasattr(self, "sidebar_frame") and self.sidebar_frame and self.sidebar_frame.winfo_exists():
             self.sidebar_frame.configure(width=self._sidebar_width)
         lbl_wrap = max(320, self._sidebar_width - 20)
@@ -9054,6 +10306,13 @@ class GUIApp(ctk.CTk):
             return
         if cam is None:
             cam = self._get_active_camaieu()
+        apt_cur = (self.last_flight_data or {}).get(self.active_phase) or {}
+        is_custom_mode = bool(apt_cur.get("custom_taxi_mode"))
+        custom_via_list = list(apt_cur.get("atc_taxi_via") or []) if is_custom_mode else []
+        tr_cur = apt_cur.get("taxi_route") or {}
+        unused_via_indices = tuple(int(i) for i in (tr_cur.get("unused_via_indices") or ()))
+        unused_idx_set = set(unused_via_indices)
+        gate_disp_cur = apt_cur.get("gate_display") or apt_cur.get("gate") or "N/A"
         fast_c_sig = (
             clearance_str,
             cam.get("s1"),
@@ -9061,173 +10320,219 @@ class GUIApp(ctk.CTk):
             det_exit,
             self.active_phase,
             int(getattr(self, "_sidebar_width", 356) or 356),
+            is_custom_mode,
+            tuple(custom_via_list),
+            unused_via_indices,
+            gate_disp_cur,
         )
         if getattr(self.clearance_pills_frame, "_fast_c_sig", None) == fast_c_sig and self.clearance_pills_frame.winfo_children():
             return
         self.clearance_pills_frame._fast_c_sig = fast_c_sig
-        raw_parts = [p.strip() for p in re.split(r'\s*(?:->|➔)\s*', str(clearance_str or "")) if p.strip()]
-        tokens = []
-        for p in raw_parts:
-            p_norm = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', p.upper()).replace(" ", "")
-            if tokens:
-                prev_norm = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', tokens[-1].upper()).replace(" ", "")
-                if p_norm and p_norm == prev_norm:
-                    if len(p) > len(tokens[-1]):
-                        tokens[-1] = p
-                    continue
-            tokens.append(p)
-        if not tokens:
-            tokens = [str(clearance_str or "ROUTE READY").strip()]
 
         sel_rwy_clean = re.sub(r'^RWY\s*', '', str(sel_rwy or "").strip(), flags=re.IGNORECASE).upper()
         det_exit_clean = str(det_exit or "").strip()
 
-        # Transform tokens into structured items: (kind, label_text, tooltip_text)
-        # where kind is "RWY_DROPDOWN", "EXIT_PILL", or "NORMAL"
+        # Transform tokens into structured items: (kind, label_text, tooltip_text, extra_meta)
         pill_items = []
-        has_rwy_dropdown = False
-        has_exit_pill = False
-
-        for idx_t, tok in enumerate(tokens):
-            # 1. Arrival combined "RWY 02 (Exit W5)" -> split into ("RWY 02  ▾") + ("EXIT : W5")
-            m_rwy_exit = re.match(r'^RWY\s+([0-9]{1,2}[LRC]?)\s*\(\s*Exit\s+([^)]+)\s*\)$', tok, flags=re.IGNORECASE)
-            if m_rwy_exit:
-                r_id = m_rwy_exit.group(1).upper()
-                ex_id = m_rwy_exit.group(2).strip()
-                pill_items.append((
-                    "RWY_DROPDOWN",
-                    f"RWY {r_id}  ▾",
-                    f"Landing Runway RWY {r_id} - Click to select another runway"
-                ))
-                has_rwy_dropdown = True
-                if ex_id:
-                    pill_items.append((
-                        "EXIT_PILL",
-                        f"EXIT : {ex_id}",
-                        f"Planned/detected runway turnoff exit: {ex_id}"
+        if is_custom_mode:
+            rwy_lbl = f"RWY {sel_rwy_clean or '--'}  ▾"
+            rwy_tip = f"Runway RWY {sel_rwy_clean or '--'} - Click to select another runway"
+            stand_item = ("NORMAL", f"Stand {gate_disp_cur}", None, None)
+            rwy_item = ("RWY_DROPDOWN", rwy_lbl, rwy_tip, None)
+            via_items = []
+            if custom_via_list:
+                for vi, v_raw in enumerate(custom_via_list):
+                    v_tok = str(v_raw or "").strip().upper()
+                    if not v_tok:
+                        continue
+                    is_un = vi in unused_idx_set
+                    via_items.append((
+                        "CUSTOM_VIA",
+                        f"{v_tok} !" if is_un else v_tok,
+                        (
+                            f"Taxiway {v_tok} not found or unreachable on route - Click to remove"
+                            if is_un
+                            else f"Taxiway {v_tok} (step #{vi + 1}) - Click to remove from route"
+                        ),
+                        (vi, is_un),
                     ))
-                    has_exit_pill = True
-                continue
+            else:
+                via_items.append(("NORMAL", "Click Taxiways", "Click taxiway badges on the map to build your route", None))
+            if self.active_phase == "arrival":
+                pill_items = [rwy_item] + via_items + [stand_item]
+            else:
+                pill_items = [stand_item] + via_items + [rwy_item]
+        else:
+            raw_parts = [p.strip() for p in re.split(r'\s*(?:->|➔)\s*', str(clearance_str or "")) if p.strip()]
+            tokens = []
+            for p in raw_parts:
+                p_norm = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', p.upper()).replace(" ", "")
+                if tokens:
+                    prev_norm = re.sub(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\s*', '', tokens[-1].upper()).replace(" ", "")
+                    if p_norm and p_norm == prev_norm:
+                        if len(p) > len(tokens[-1]):
+                            tokens[-1] = p
+                        continue
+                tokens.append(p)
+            if not tokens:
+                tokens = [str(clearance_str or "ROUTE READY").strip()]
 
-            # 2. Arrival live states: "Next Exit W5", "Exit W5", "Vacated RWY 02"
-            m_live_exit = re.match(r'^(?:Next\s+)?Exit\s+(.+)$', tok, flags=re.IGNORECASE)
-            if m_live_exit and self.active_phase == "arrival":
-                ex_id = m_live_exit.group(1).strip()
-                r_id = sel_rwy_clean or "--"
-                if not has_rwy_dropdown:
+            has_rwy_dropdown = False
+            has_exit_pill = False
+
+            for idx_t, tok in enumerate(tokens):
+                # 1. Arrival combined "RWY 02 (Exit W5)" -> split into ("RWY 02  ▾") + ("EXIT : W5")
+                m_rwy_exit = re.match(r'^RWY\s+([0-9]{1,2}[LRC]?)\s*\(\s*Exit\s+([^)]+)\s*\)$', tok, flags=re.IGNORECASE)
+                if m_rwy_exit:
+                    r_id = m_rwy_exit.group(1).upper()
+                    ex_id = m_rwy_exit.group(2).strip()
                     pill_items.append((
                         "RWY_DROPDOWN",
                         f"RWY {r_id}  ▾",
-                        f"Landing Runway RWY {r_id} - Click to select another runway"
+                        f"Landing Runway RWY {r_id} - Click to select another runway",
+                        None,
                     ))
                     has_rwy_dropdown = True
-                if ex_id and not has_exit_pill:
+                    if ex_id:
+                        pill_items.append((
+                            "EXIT_PILL",
+                            f"EXIT : {ex_id}",
+                            f"Planned/detected runway turnoff exit: {ex_id}",
+                            None,
+                        ))
+                        has_exit_pill = True
+                    continue
+
+                # 2. Arrival live states: "Next Exit W5", "Exit W5", "Vacated RWY 02"
+                m_live_exit = re.match(r'^(?:Next\s+)?Exit\s+(.+)$', tok, flags=re.IGNORECASE)
+                if m_live_exit and self.active_phase == "arrival":
+                    ex_id = m_live_exit.group(1).strip()
+                    r_id = sel_rwy_clean or "--"
+                    if not has_rwy_dropdown:
+                        pill_items.append((
+                            "RWY_DROPDOWN",
+                            f"RWY {r_id}  ▾",
+                            f"Landing Runway RWY {r_id} - Click to select another runway",
+                            None,
+                        ))
+                        has_rwy_dropdown = True
+                    if ex_id and not has_exit_pill:
+                        pill_items.append((
+                            "EXIT_PILL",
+                            f"EXIT : {ex_id}",
+                            f"Runway turnoff exit: {ex_id}",
+                            None,
+                        ))
+                        has_exit_pill = True
+                    continue
+
+                m_vac_rwy = re.match(r'^Vacated\s+RWY\s+([0-9]{1,2}[LRC]?)$', tok, flags=re.IGNORECASE)
+                if m_vac_rwy:
+                    r_id = m_vac_rwy.group(1).upper()
                     pill_items.append((
-                        "EXIT_PILL",
-                        f"EXIT : {ex_id}",
-                        f"Runway turnoff exit: {ex_id}"
+                        "RWY_DROPDOWN",
+                        f"RWY {r_id}  ▾",
+                        f"Vacated Runway RWY {r_id} - Click to select another runway",
+                        None,
                     ))
-                    has_exit_pill = True
-                continue
+                    has_rwy_dropdown = True
+                    if det_exit_clean and not has_exit_pill and self.active_phase == "arrival":
+                        pill_items.append((
+                            "EXIT_PILL",
+                            f"EXIT : {det_exit_clean}",
+                            f"Runway turnoff exit: {det_exit_clean}",
+                            None,
+                        ))
+                        has_exit_pill = True
+                    continue
 
-            m_vac_rwy = re.match(r'^Vacated\s+RWY\s+([0-9]{1,2}[LRC]?)$', tok, flags=re.IGNORECASE)
-            if m_vac_rwy:
-                r_id = m_vac_rwy.group(1).upper()
-                pill_items.append((
-                    "RWY_DROPDOWN",
-                    f"RWY {r_id}  ▾",
-                    f"Vacated Runway RWY {r_id} - Click to select another runway"
-                ))
-                has_rwy_dropdown = True
-                if det_exit_clean and not has_exit_pill and self.active_phase == "arrival":
+                # 3. Departure "Hold D (RWY 20)" or "Hold Short RWY 20"
+                m_hold_named = re.match(r'^Hold\s+(.+?)\s*\(\s*RWY\s+([0-9]{1,2}[LRC]?)\s*\)$', tok, flags=re.IGNORECASE)
+                if m_hold_named:
+                    h_name = m_hold_named.group(1).strip()
+                    r_id = m_hold_named.group(2).upper()
+                    if h_name and h_name.upper() != "SHORT":
+                        if not pill_items or pill_items[-1][1].upper() != h_name.upper():
+                            pill_items.append(("NORMAL", h_name, f"Holding point {h_name}", None))
                     pill_items.append((
-                        "EXIT_PILL",
-                        f"EXIT : {det_exit_clean}",
-                        f"Runway turnoff exit: {det_exit_clean}"
+                        "RWY_DROPDOWN",
+                        f"RWY {r_id}  ▾",
+                        f"Hold Short {h_name} (RWY {r_id}) - Click to select another runway",
+                        None,
                     ))
-                    has_exit_pill = True
-                continue
+                    has_rwy_dropdown = True
+                    continue
 
-            # 3. Departure "Hold D (RWY 20)" or "Hold Short RWY 20"
-            m_hold_named = re.match(r'^Hold\s+(.+?)\s*\(\s*RWY\s+([0-9]{1,2}[LRC]?)\s*\)$', tok, flags=re.IGNORECASE)
-            if m_hold_named:
-                h_name = m_hold_named.group(1).strip()
-                r_id = m_hold_named.group(2).upper()
-                if h_name and h_name.upper() != "SHORT":
-                    if not pill_items or pill_items[-1][1].upper() != h_name.upper():
-                        pill_items.append(("NORMAL", h_name, f"Holding point {h_name}"))
-                pill_items.append((
-                    "RWY_DROPDOWN",
-                    f"RWY {r_id}  ▾",
-                    f"Hold Short {h_name} (RWY {r_id}) - Click to select another runway"
-                ))
-                has_rwy_dropdown = True
-                continue
-
-            m_hold_short = re.match(r'^Hold\s+Short\s+RWY\s+([0-9]{1,2}[LRC]?)$', tok, flags=re.IGNORECASE)
-            if m_hold_short:
-                r_id = m_hold_short.group(1).upper()
-                pill_items.append((
-                    "RWY_DROPDOWN",
-                    f"RWY {r_id}  ▾",
-                    f"Hold Short RWY {r_id} - Click to select another runway"
-                ))
-                has_rwy_dropdown = True
-                continue
-
-            # 4. Departure "RWY 20 Entered"
-            m_rwy_entered = re.match(r'^RWY\s+([0-9]{1,2}[LRC]?)\s+Entered$', tok, flags=re.IGNORECASE)
-            if m_rwy_entered:
-                r_id = m_rwy_entered.group(1).upper()
-                pill_items.append((
-                    "RWY_DROPDOWN",
-                    f"RWY {r_id}  ▾",
-                    f"Active Runway RWY {r_id} - Click to select another runway"
-                ))
-                has_rwy_dropdown = True
-                pill_items.append(("NORMAL", "Entered", None))
-                continue
-
-            # 5. Plain "RWY 20" / "RWY 02"
-            m_plain_rwy = re.match(r'^RWY\s+([0-9]{1,2}[LRC]?|--)$', tok, flags=re.IGNORECASE)
-            if m_plain_rwy:
-                r_id = m_plain_rwy.group(1).upper()
-                if r_id == "--" and sel_rwy_clean:
-                    r_id = sel_rwy_clean
-                pill_items.append((
-                    "RWY_DROPDOWN",
-                    f"RWY {r_id}  ▾",
-                    f"Runway RWY {r_id} - Click to select another runway"
-                ))
-                has_rwy_dropdown = True
-                if self.active_phase == "arrival" and det_exit_clean and not has_exit_pill:
+                m_hold_short = re.match(r'^Hold\s+Short\s+RWY\s+([0-9]{1,2}[LRC]?)$', tok, flags=re.IGNORECASE)
+                if m_hold_short:
+                    r_id = m_hold_short.group(1).upper()
                     pill_items.append((
-                        "EXIT_PILL",
-                        f"EXIT : {det_exit_clean}",
-                        f"Planned/detected runway turnoff exit: {det_exit_clean}"
+                        "RWY_DROPDOWN",
+                        f"RWY {r_id}  ▾",
+                        f"Hold Short RWY {r_id} - Click to select another runway",
+                        None,
                     ))
-                    has_exit_pill = True
-                continue
+                    has_rwy_dropdown = True
+                    continue
 
-            pill_items.append(("NORMAL", tok, None))
-
-        if not has_rwy_dropdown and sel_rwy_clean:
-            rwy_item = (
-                "RWY_DROPDOWN",
-                f"RWY {sel_rwy_clean}  ▾",
-                f"Runway RWY {sel_rwy_clean} - Click to select another runway"
-            )
-            if self.active_phase == "arrival":
-                ins = [rwy_item]
-                if det_exit_clean and not has_exit_pill:
-                    ins.append((
-                        "EXIT_PILL",
-                        f"EXIT : {det_exit_clean}",
-                        f"Planned/detected runway turnoff exit: {det_exit_clean}"
+                # 4. Departure "RWY 20 Entered"
+                m_rwy_entered = re.match(r'^RWY\s+([0-9]{1,2}[LRC]?)\s+Entered$', tok, flags=re.IGNORECASE)
+                if m_rwy_entered:
+                    r_id = m_rwy_entered.group(1).upper()
+                    pill_items.append((
+                        "RWY_DROPDOWN",
+                        f"RWY {r_id}  ▾",
+                        f"Active Runway RWY {r_id} - Click to select another runway",
+                        None,
                     ))
-                pill_items = ins + pill_items
-            else:
-                pill_items.append(rwy_item)
+                    has_rwy_dropdown = True
+                    pill_items.append(("NORMAL", "Entered", None, None))
+                    continue
+
+                # 5. Plain "RWY 20" / "RWY 02"
+                m_plain_rwy = re.match(r'^RWY\s+([0-9]{1,2}[LRC]?|--)$', tok, flags=re.IGNORECASE)
+                if m_plain_rwy:
+                    r_id = m_plain_rwy.group(1).upper()
+                    if r_id == "--" and sel_rwy_clean:
+                        r_id = sel_rwy_clean
+                    pill_items.append((
+                        "RWY_DROPDOWN",
+                        f"RWY {r_id}  ▾",
+                        f"Runway RWY {r_id} - Click to select another runway",
+                        None,
+                    ))
+                    has_rwy_dropdown = True
+                    if self.active_phase == "arrival" and det_exit_clean and not has_exit_pill:
+                        pill_items.append((
+                            "EXIT_PILL",
+                            f"EXIT : {det_exit_clean}",
+                            f"Planned/detected runway turnoff exit: {det_exit_clean}",
+                            None,
+                        ))
+                        has_exit_pill = True
+                    continue
+
+                pill_items.append(("NORMAL", tok, None, None))
+
+            if not has_rwy_dropdown and sel_rwy_clean:
+                rwy_item = (
+                    "RWY_DROPDOWN",
+                    f"RWY {sel_rwy_clean}  ▾",
+                    f"Runway RWY {sel_rwy_clean} - Click to select another runway",
+                    None,
+                )
+                if self.active_phase == "arrival":
+                    ins = [rwy_item]
+                    if det_exit_clean and not has_exit_pill:
+                        ins.append((
+                            "EXIT_PILL",
+                            f"EXIT : {det_exit_clean}",
+                            f"Planned/detected runway turnoff exit: {det_exit_clean}",
+                            None,
+                        ))
+                    pill_items = ins + pill_items
+                else:
+                    pill_items.append(rwy_item)
 
         self._last_clearance_args = (clearance_str, cam, sel_rwy, det_exit)
         sb_w = int(getattr(self, "_sidebar_width", 356) or 356)
@@ -9246,18 +10551,18 @@ class GUIApp(ctk.CTk):
         rows_plan = []
         cur_plan_row = []
         cur_w = 0
-        for idx, (kind, tok, tip_txt) in enumerate(pill_items):
+        for idx, (kind, tok, tip_txt, extra_meta) in enumerate(pill_items):
             est_w = max(84, len(tok) * 9.8 + 38)
             if cur_plan_row and (cur_w + est_w > max_row_w):
                 rows_plan.append(cur_plan_row)
                 cur_plan_row = []
                 cur_w = 0
-            cur_plan_row.append((idx, kind, tok, tip_txt))
+            cur_plan_row.append((idx, kind, tok, tip_txt, extra_meta))
             cur_w += est_w + 7
         if cur_plan_row:
             rows_plan.append(cur_plan_row)
 
-        plan_sig = tuple(tuple((kind, tok) for _, kind, tok, _ in r) for r in rows_plan)
+        plan_sig = tuple(tuple((kind, tok, extra_meta) for _, kind, tok, _, extra_meta in r) for r in rows_plan)
         sig = (plan_sig, pool, self.active_phase)
         if getattr(self, "_last_clearance_val", None) == sig and len(self.clearance_pills_frame.winfo_children()) > 0:
             return
@@ -9270,7 +10575,7 @@ class GUIApp(ctk.CTk):
         for plan_row in rows_plan:
             cur_row = ctk.CTkFrame(self.clearance_pills_frame, fg_color="transparent", border_width=0)
             cur_row.pack(anchor="w", pady=(0, 8))
-            for idx, kind, tok, tip_txt in plan_row:
+            for idx, kind, tok, tip_txt, extra_meta in plan_row:
                 pill_bg = pool[idx % len(pool)]
                 if kind == "RWY_DROPDOWN":
                     p_frame = ctk.CTkFrame(cur_row, fg_color=pill_bg, corner_radius=8, border_width=0, cursor="hand2")
@@ -9295,6 +10600,27 @@ class GUIApp(ctk.CTk):
                         t_obj = Tooltip(p_frame, tip_txt)
                         t_obj.bind_child(lbl_p)
                         self._clearance_rwy_tooltip = t_obj
+                elif kind == "CUSTOM_VIA":
+                    via_idx, is_un = extra_meta
+                    c_bg = "#B45309" if is_un else pill_bg
+                    c_fg = "#FEF3C7" if is_un else "#FFFFFF"
+                    lbl_p = ctk.CTkLabel(
+                        cur_row,
+                        text=tok,
+                        width=52,
+                        height=38,
+                        fg_color=c_bg,
+                        text_color=c_fg,
+                        corner_radius=8,
+                        font=ctk.CTkFont(size=14, weight="bold"),
+                        padx=16,
+                        pady=8,
+                        cursor="hand2"
+                    )
+                    lbl_p.pack(side="left", padx=(0, 7))
+                    lbl_p.bind("<Button-1>", lambda e, rm_i=via_idx: self._on_taxiway_selected(remove_idx=rm_i))
+                    if tip_txt:
+                        Tooltip(lbl_p, tip_txt)
                 else:
                     is_stand_pill = bool(re.match(r'^(?:STAND|GATE|PARKING|RAMP|DOCK)\b', str(tok or ""), flags=re.IGNORECASE))
                     is_twy_pill = bool(
@@ -9463,16 +10789,31 @@ class GUIApp(ctk.CTk):
             apt_name = self.backend.get_airport_display_name(icao_code, raw_apt_name)
         else:
             apt_name = raw_apt_name
+        if apt_name and icao_code and apt_name.strip().upper() == icao_code.strip().upper():
+            apt_name = ""
         icao_title = f"{icao_code} - {apt_name}" if apt_name else icao_code
+        self._current_apt_header_title = icao_title
+        can_edit_apt = (self.active_phase == "arrival") or not bool(result.get("is_airborne", False))
         self._sb_icao_title_lbl.configure(
             text=icao_title,
-            cursor="hand2" if self.active_phase == "arrival" else ""
+            cursor="hand2" if can_edit_apt else ""
         )
-        if hasattr(self, "_sb_icao_title_tip") and self._sb_icao_title_tip:
-            self._sb_icao_title_tip.text = (
-                "Click to change arrival airport or divert to alternate"
-                if self.active_phase == "arrival" else ""
+        if hasattr(self, "vector_chart") and self.vector_chart and self.vector_chart.winfo_exists():
+            self.vector_chart.set_collapsed_airport_title(
+                icao_title,
+                show=bool(getattr(self, "_sidebar_collapsed", False)),
+                is_arrival=(self.active_phase == "arrival"),
+                can_edit=can_edit_apt
             )
+        if hasattr(self, "_sb_icao_title_tip") and self._sb_icao_title_tip:
+            if can_edit_apt:
+                self._sb_icao_title_tip.text = (
+                    "Click to change arrival airport or divert to alternate"
+                    if self.active_phase == "arrival"
+                    else "Click to enter or change departure airport ICAO"
+                )
+            else:
+                self._sb_icao_title_tip.text = ""
 
         city_str = str(airport_data.get("city") or "").strip()
         if not city_str and hasattr(self, "backend") and self.backend and icao_code:
@@ -9489,10 +10830,35 @@ class GUIApp(ctk.CTk):
         else:
             self._sb_err_container.pack_forget()
 
-        gate_val = airport_data.get("gate") or "N/A"
-        if airport_data.get("osm") and gate_val != "N/A":
-            gate_val = f"Stand {gate_val}"
-        self._sb_gate_pill_lbl.configure(text=f"   {gate_val}   ", fg_color=cam["s1"], text_color="#FFFFFF")
+        msfs_st = str(airport_data.get("msfs_stand") or "").strip()
+        gsx_al = str(airport_data.get("gsx_alias") or airport_data.get("gate_alias") or "").strip()
+        raw_gate_fb = str(airport_data.get("gate_display") or airport_data.get("gate") or "N/A").strip()
+        if msfs_st and raw_gate_fb != "N/A":
+            hero_txt = f"STAND {msfs_st}"
+        elif raw_gate_fb != "N/A":
+            hero_txt = raw_gate_fb if raw_gate_fb.upper().startswith("STAND ") else f"STAND {raw_gate_fb}"
+        else:
+            hero_txt = "N/A"
+        if len(hero_txt) > 16:
+            g_font_sz, g_padx, g_txt = 20, 14, f"  {hero_txt}  "
+        elif len(hero_txt) > 11:
+            g_font_sz, g_padx, g_txt = 26, 18, f"  {hero_txt}  "
+        else:
+            g_font_sz, g_padx, g_txt = 32, 22, f"  {hero_txt}  "
+        self._sb_gate_pill_lbl.configure(
+            text=g_txt, fg_color=cam["s1"], text_color="#FFFFFF",
+            font=self._get_cached_bold_font(g_font_sz), padx=g_padx
+        )
+        if hasattr(self, "_sb_gate_alias_lbl") and self._sb_gate_alias_lbl and self._sb_gate_alias_lbl.winfo_exists():
+            if gsx_al and raw_gate_fb != "N/A":
+                self._sb_gate_alias_lbl.configure(text=gsx_al)
+                self._sb_gate_pill_lbl.pack_configure(pady=(4, 6))
+                if not self._sb_gate_alias_lbl.winfo_ismapped():
+                    self._sb_gate_alias_lbl.pack(anchor="center", pady=(0, 14), after=self._sb_gate_pill_lbl)
+            else:
+                if self._sb_gate_alias_lbl.winfo_ismapped():
+                    self._sb_gate_alias_lbl.pack_forget()
+                self._sb_gate_pill_lbl.pack_configure(pady=(4, 18))
 
         has_jetway = airport_data.get("has_jetway")
         if has_jetway is None:
@@ -9577,6 +10943,8 @@ class GUIApp(ctk.CTk):
             self._sb_gsx_pill.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(0, 0))
         else:
             self._sb_gsx_pill.grid_remove()
+
+        self._update_sidebar_gsx_profile_strip(airport_data)
 
         sel_rwy = airport_data.get("selected_runway") or "RWY"
         tr = airport_data.get("taxi_route") or {}
@@ -9664,6 +11032,9 @@ class GUIApp(ctk.CTk):
             except Exception:
                 ctk_al_logo = None
 
+        self._raw_strip_al_txt = raw_al_str
+        self._raw_strip_cs_txt = callsign_raw
+        self._raw_strip_ac_txt = ac_ver_raw
         strip_sig = (al_str, cs_str, reg_str, ac_str, logo_gen, cam["s1"], cam["s2"], cam["s3"], cam["s4"])
         if not hasattr(self, "_lbl_strip_al") or not self._lbl_strip_al or not self._lbl_strip_al.winfo_exists():
             for w in self.flight_strip_frame.winfo_children():
@@ -9678,14 +11049,14 @@ class GUIApp(ctk.CTk):
             self._lbl_strip_al = ctk.CTkLabel(
                 self.flight_strip_frame, text=al_str,
                 height=46, fg_color=cam["s1"], text_color="#FFFFFF", corner_radius=8,
-                font=ctk.CTkFont(size=15, weight="bold"), padx=18, pady=6
+                font=self._get_cached_bold_font(15), padx=18, pady=6
             )
             self._lbl_strip_al.pack(side="left", padx=(0, 8))
 
             self._lbl_strip_cs = ctk.CTkLabel(
                 self.flight_strip_frame, text=cs_str, height=46,
                 fg_color=cam["s2"], text_color="#FFFFFF", corner_radius=8,
-                font=ctk.CTkFont(size=14, weight="bold"), padx=14, pady=6
+                font=self._get_cached_bold_font(14), padx=14, pady=6
             )
             if cs_str:
                 self._lbl_strip_cs.pack(side="left", padx=(0, 8))
@@ -9693,7 +11064,7 @@ class GUIApp(ctk.CTk):
             self._lbl_strip_reg = ctk.CTkLabel(
                 self.flight_strip_frame, text=reg_str, height=46,
                 fg_color=cam["s3"], text_color="#FFFFFF", corner_radius=8,
-                font=ctk.CTkFont(size=14, weight="bold"), padx=14, pady=6
+                font=self._get_cached_bold_font(14), padx=14, pady=6
             )
             if reg_str:
                 self._lbl_strip_reg.pack(side="left", padx=(0, 8))
@@ -9701,41 +11072,49 @@ class GUIApp(ctk.CTk):
             self._lbl_strip_ac = ctk.CTkLabel(
                 self.flight_strip_frame, text=ac_str, height=46,
                 fg_color=cam["s4"], text_color="#FFFFFF", corner_radius=8,
-                font=ctk.CTkFont(size=14, weight="bold"), padx=14, pady=6
+                font=self._get_cached_bold_font(14), padx=14, pady=6
             )
             self._lbl_strip_ac.pack(side="left")
             self._last_strip_vals = strip_sig
+            self._apply_responsive_header_layout(force=True)
         elif getattr(self, "_last_strip_vals", None) != strip_sig:
             self._last_strip_vals = strip_sig
             if hasattr(self, "_lbl_strip_logo") and self._lbl_strip_logo and self._lbl_strip_logo.winfo_exists():
                 self._lbl_strip_logo.configure(image=ctk_al_logo)
-                if ctk_al_logo is not None:
+                if ctk_al_logo is not None and self._lbl_strip_al.winfo_ismapped():
                     self._lbl_strip_logo.pack(side="left", padx=(0, 8), before=self._lbl_strip_al)
                 else:
                     self._lbl_strip_logo.pack_forget()
             self._lbl_strip_al.configure(text=al_str, fg_color=cam["s1"], text_color="#FFFFFF")
-            self._lbl_strip_cs.configure(text=cs_str, fg_color=cam["s2"], text_color="#FFFFFF")
-            if cs_str:
-                self._lbl_strip_cs.pack(side="left", padx=(0, 8), before=self._lbl_strip_reg if reg_str else self._lbl_strip_ac)
-            else:
-                self._lbl_strip_cs.pack_forget()
             self._lbl_strip_reg.configure(text=reg_str, fg_color=cam["s3"], text_color="#FFFFFF")
-            if reg_str:
+            if reg_str and self._lbl_strip_ac.winfo_ismapped():
                 self._lbl_strip_reg.pack(side="left", padx=(0, 8), before=self._lbl_strip_ac)
             else:
                 self._lbl_strip_reg.pack_forget()
+            self._lbl_strip_cs.configure(text=cs_str, fg_color=cam["s2"], text_color="#FFFFFF")
+            if cs_str:
+                before_cs = self._lbl_strip_reg if (reg_str and self._lbl_strip_reg.winfo_ismapped()) else self._lbl_strip_ac
+                if before_cs.winfo_ismapped():
+                    self._lbl_strip_cs.pack(side="left", padx=(0, 8), before=before_cs)
+                else:
+                    self._lbl_strip_cs.pack(side="left", padx=(0, 8))
+            else:
+                self._lbl_strip_cs.pack_forget()
             self._lbl_strip_ac.configure(text=ac_str, fg_color=cam["s4"], text_color="#FFFFFF")
+            self._apply_responsive_header_layout(force=True)
 
         # 2. Update BeyondATC-style Phase Switcher Cards (DEPARTURE vs ARRIVAL) with Airline Camaïeu
         dep = result.get("departure") or {}
         arr = result.get("arrival") or {}
 
         dep_icao_txt = str(dep.get("icao") or "----").strip().upper()
-        dep_gate_txt = f"STAND {dep.get('gate')}" if dep.get("gate") else "NO STAND"
+        dep_gate_disp = dep.get("gate_display") or dep.get("gate")
+        dep_gate_txt = f"STAND {dep_gate_disp}" if dep_gate_disp else "NO STAND"
         dep_rwy_txt = f"RWY {dep.get('selected_runway')}" if dep.get("selected_runway") else "RWY --"
 
         arr_icao_txt = str(arr.get("icao") or "----").strip().upper()
-        arr_gate_txt = f"STAND {arr.get('gate')}" if arr.get("gate") else "NO STAND"
+        arr_gate_disp = arr.get("gate_display") or arr.get("gate")
+        arr_gate_txt = f"STAND {arr_gate_disp}" if arr_gate_disp else "NO STAND"
         arr_rwy_txt = f"RWY {arr.get('selected_runway')}" if arr.get("selected_runway") else "RWY --"
 
         u_ac = result.get("user_aircraft")
@@ -9780,8 +11159,8 @@ class GUIApp(ctk.CTk):
         # Keep sync loop signature up-to-date so check_sync_loop never double-renders 200ms after a click
         self._last_rendered_signature = (
             result.get("aircraft"), result.get("airline"),
-            dep.get("icao"), dep.get("gate"), dep.get("gate_source"), dep.get("atc_runway_source"), dep.get("selected_runway"), dep.get("atc_runway"), bool(dep.get("custom_taxi_mode")), None if dep.get("atc_taxi_via") is None else tuple(dep.get("atc_taxi_via")), dep.get("bypassed_summary"),
-            arr.get("icao"), arr.get("gate"), arr.get("gate_source"), arr.get("atc_runway_source"), arr.get("selected_runway"), arr.get("atc_runway"), bool(arr.get("custom_taxi_mode")), None if arr.get("atc_taxi_via") is None else tuple(arr.get("atc_taxi_via")), arr.get("bypassed_summary"),
+            dep.get("icao"), dep.get("gate"), dep.get("gate_display"), dep.get("gate_source"), dep.get("atc_runway_source"), dep.get("selected_runway"), dep.get("atc_runway"), bool(dep.get("custom_taxi_mode")), None if dep.get("atc_taxi_via") is None else tuple(dep.get("atc_taxi_via")), dep.get("bypassed_summary"),
+            arr.get("icao"), arr.get("gate"), arr.get("gate_display"), arr.get("gate_source"), arr.get("atc_runway_source"), arr.get("selected_runway"), arr.get("atc_runway"), bool(arr.get("custom_taxi_mode")), None if arr.get("atc_taxi_via") is None else tuple(arr.get("atc_taxi_via")), arr.get("bypassed_summary"),
             self.active_phase, eff_map_hib, show_maps_cfg, is_airborne
         )
         self._last_route_cam_key = (
@@ -9823,7 +11202,7 @@ class GUIApp(ctk.CTk):
 
             if eff_map_hib:
                 arr_icao_lbl = arr.get("icao") or "DESTINATION"
-                arr_gate_lbl = arr.get("gate") or "N/A"
+                arr_gate_lbl = arr.get("gate_display") or arr.get("gate") or "N/A"
                 arr_rwy_lbl = arr.get("selected_runway") or "AUTO"
 
                 ctk.CTkLabel(
@@ -9895,6 +11274,12 @@ class GUIApp(ctk.CTk):
                 app_ref=self
             )
             self.vector_chart.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=0)
+            self.vector_chart.set_collapsed_airport_title(
+                getattr(self, "_current_apt_header_title", ""),
+                show=bool(getattr(self, "_sidebar_collapsed", False)),
+                is_arrival=(self.active_phase == "arrival"),
+                can_edit=(self.active_phase == "arrival") or not bool(result.get("is_airborne", False))
+            )
             self._refresh_updater_buttons()
         else:
             if not preserve_camera:

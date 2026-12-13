@@ -21,6 +21,7 @@ from interoperability_hub import (
     strip_redundant_gate_suffix,
     gate_tokens_match,
 )
+from gsx_profile_generator import GSXProfileGenerator, is_gatefinder_profile_filename
 from SimConnect import SimConnect as SC, RECV_SIMOBJECT_DATA_BYTYPE, OBJECT_ID_USER
 from SimConnect.datadef import DataDefinition
 from SimConnect.scdefs import (
@@ -260,13 +261,29 @@ BUSINESS_AVIATION_OPERATORS = {
 CARGO_AIRLINE_OPERATORS = {
     "FDX", "UPS", "DHL", "DHK", "BCS", "DHA", "DAE", "DHX",
     "CLX", "ICV", "GEC", "BOX", "GTI", "PAC", "CKS", "NCA",
-    "ABX", "AJK", "SQC", "CCG", "CKK", "MPH", "CMA", "FPO",
+    "ABX", "ATN", "AJK", "SQC", "CCG", "CKK", "MPH", "CMA", "FPO",
     "ABR", "TAY", "CJT", "SWT", "SWN", "NPT", "AZG", "AZQ",
     "ICL", "CHG", "SRR", "RUN", "MNB", "WGN", "NCR", "AJT",
     "CSS", "HYT", "YZR", "UTP", "ACP", "BBD", "SRN", "IMX",
     "CFS", "MTN", "MAL", "NAC", "KFS", "LYC", "TUP", "VDA",
     "ADB", "CSG", "CAO", "SHQ", "CAR",
+    "BGA", "SOO", "KZU", "EMP", "WIG", "VTS", "TNO", "CWC",
 }
+
+
+def parse_custom_cargo_prefixes(raw_value):
+    """
+    Parses a comma/space/semicolon-separated list of custom Cargo Virtual Airline
+    ICAO callsign prefixes (e.g. 'CGO, VFC, BXC') into a normalized uppercase set.
+    """
+    if not raw_value:
+        return set()
+    res = set()
+    for tok in re.split(r"[\s,;/|]+", str(raw_value).upper()):
+        cleaned = re.sub(r"[^A-Z0-9]", "", tok.strip())
+        if 2 <= len(cleaned) <= 5 and any(ch.isalpha() for ch in cleaned):
+            res.add(cleaned)
+    return res
 
 MILITARY_FIGHTER_TRAINER_TYPES = {
     "RFAL", "MIR2", "M2000", "F1", "EUFI", "EF2K", "GRIP", "JAS39", "TOR",
@@ -348,6 +365,7 @@ ATC_CALLSIGN_TO_ICAO_MAP = {
     "SINGAPORE": "SIA", "CATHAY": "CPA", "QANTAS": "QFA",
     "ALL NIPPON": "ANA", "JAPANAIR": "JAL", "KOREANAIR": "KAL",
     "CORSAIR": "CRL", "FRENCH BEE": "FBU", "FRENCH WEST": "FWI",
+    "AEROFLOT": "AFL",
 }
 
 
@@ -755,6 +773,18 @@ def infer_airport_stand_terminal(icao, gate_name, current_term=""):
         if let_val in ("B", "C", "F", "Q", "R", "S") or cur_l in ("gate b", "gate c", "gate f", "gate q", "gate r", "gate s", "terminal b", "terminal c", "terminal f", "terminal r"):
             return "Orly 4 (International & Outre-Mer)"
 
+    if icao_u == "GMME":
+        if g_clean == "V" or "royal" in cur_l or "vip" in cur_l:
+            return "Royal Pavilion (VIP)"
+        if let_val == "G" or cur_l == "apron g" or "military" in cur_l or "gendarmerie" in cur_l:
+            return "Apron G (Military / State)"
+        if let_val == "D" or (num_val is not None and (1 <= num_val <= 16 or 51 <= num_val <= 69) and not let_val):
+            return "General Aviation Apron"
+        if let_val in ("C", "J") or (num_val is not None and 41 <= num_val <= 42):
+            return "Terminal 1"
+        if let_val == "E":
+            return "Terminal 2 (Commercial Apron)"
+
     return cur
 
 
@@ -765,6 +795,7 @@ AIRLINE_BRAND_STYLES = {
     "OAW": ("#DC2626", "#FFFFFF", "#DC2626", "2L"),
     "AFR": ("#002157", "#FFFFFF", "#EF4444", "AF"),
     "HOP": ("#002157", "#FFFFFF", "#EF4444", "A5"),
+    "AFL": ("#003594", "#FFFFFF", "#E30613", "SU"),
     "EZY": ("#FF6600", "#FFFFFF", "#FF6600", "U2"),
     "EJU": ("#FF6600", "#FFFFFF", "#FF6600", "EC"),
     "EZS": ("#FF6600", "#FFFFFF", "#FF6600", "DS"),
@@ -994,6 +1025,7 @@ AIRLINE_FULL_NAMES = {
     "OAW": "Helvetic Airways",
     "AFR": "Air France",
     "HOP": "Air France HOP",
+    "AFL": "Aeroflot",
     "EZY": "easyJet",
     "EJU": "easyJet Europe",
     "EZS": "easyJet Switzerland",
@@ -1336,7 +1368,7 @@ GSX_TOKEN_TO_ICAO_MAP = {
     "G3": "GLO", "GOL": "GLO", "AD": "AZU", "AZUL": "AZU",
     "AR": "ARG", "AM": "AMX", "AV": "AVA", "CM": "CMP",
     "LH": "DLH", "LX": "SWR", "OS": "AUA", "SN": "BEL", "EW": "EWG", "4U": "GWI",
-    "AF": "AFR", "KL": "KLM", "HV": "TRA", "TO": "TVF",
+    "AF": "AFR", "KL": "KLM", "HV": "TRA", "TO": "TVF", "SU": "AFL", "AEROFLOT": "AFL",
     "BA": "BAW", "IB": "IBE", "VY": "VLG", "EI": "EIN", "AY": "FIN",
     "U2": "EZY", "FR": "RYR", "W6": "WZZ", "DY": "NAX", "LS": "EXS", "BY": "TOM",
     "SK": "SAS", "TP": "TAP", "AZ": "ITY", "ITA": "ITY", "TK": "THY", "PC": "PGT",
@@ -1937,42 +1969,138 @@ def infer_stand_airlines(
     return default_pool[blk % len(default_pool)]
 
 
-def is_freighter_aircraft(ac_icao, ac_name="", sim_title=""):
+def is_freighter_aircraft(ac_icao, ac_name="", sim_title="", base_type=""):
     if not ac_icao: ac_icao = ""
     if not ac_name: ac_name = ""
     if not sim_title: sim_title = ""
+    if not base_type: base_type = ""
     ac_icao_u = str(ac_icao).upper().strip()
+    base_u = str(base_type).upper().strip()
     ac_name_u = str(ac_name).upper().strip()
     title_u = str(sim_title).upper().strip()
 
     cargo_icaos = {
-        "B77F", "A332F", "A333F", "B748F", "B744F", "B742F", "B74F", "B738F", "B738BCF", "B737F", "B733F", "B734F",
-        "B722F", "B752F", "B763F", "B762F", "B76F", "MD11F", "A306F", "A310F", "A321F", "A320F", "A330F",
-        "AN124", "AN225", "AN22", "AN12", "AN26", "AN72", "IL76", "AT7F", "AT4F", "C208F",
-        "DC10F", "L1011F", "B707F", "DC8F", "B77L_F"
+        "B77F", "B772F", "B77LF", "B77L_F", "B77XF", "B778F",
+        "A332F", "A333F", "A333P2F", "A330F", "A35KF",
+        "B748F", "B744F", "B744ERF", "B744BCF", "B744BDSF", "B742F", "B74F",
+        "B738F", "B738BCF", "B738BDSF", "B738SF", "B737F", "B733F", "B734F", "B734SF",
+        "B722F", "B752F", "B752SF", "B752PCF", "B763F", "B763BCF", "B763BDSF", "B762F", "B76F",
+        "MD11F", "MD11CF", "A306F", "A310F", "A321F", "A321P2F", "A320F", "A320P2F",
+        "AN124", "AN225", "AN22", "AN12", "AN26", "AN72", "IL76",
+        "AT7F", "AT72F", "AT75F", "AT76F", "AT4F", "AT45F", "C208F",
+        "E190F", "E195F", "BA46QT", "B462QT", "B463QT",
+        "DC10F", "L1011F", "B707F", "DC8F",
     }
-    if ac_icao_u in cargo_icaos:
-        return True
-
-    if any(k in ac_icao_u for k in ("BCF", "P2F", "BDSF")) or re.match(r"^(?:A3\d\d|B7\d\d|MD11|DC\d\d|AT\d\d)F$", ac_icao_u):
-        return True
+    for code_u in (ac_icao_u, base_u):
+        if not code_u:
+            continue
+        if code_u in cargo_icaos:
+            return True
+        if any(k in code_u for k in ("BCF", "P2F", "BDSF", "PCF")) or re.match(
+            r"^(?:A3\d\d|B7\d\d|MD11|DC\d\d|AT\d\d|E19\d)(?:F|SF|ERF|LRF|CF)$|^(?:BA46|B46[123])QT$",
+            code_u,
+        ):
+            return True
 
     combined_u = f"{ac_name_u} {title_u}".strip()
     if not combined_u:
         return False
 
     explicit_freighter_models = (
-        "777F", "777-F", "777-200LRF", "747-8F", "747-400F", "747-400ERF",
-        "A300-600RF", "A300-600F", "A330-200F", "A321-200P2F", "A321P2F", "A320P2F",
-        "MD-11F", "767-300F", "767-300ERF", "757-200F", "737-800F", "737-800BCF", "727-200F",
+        "777F", "777-F", "777-200F", "777-200LRF", "747-8F", "747-400F", "747-400ERF",
+        "747-400BCF", "747-400BDSF", "A300-600RF", "A300-600F", "A310-300F",
+        "A330-200F", "A330-200P2F", "A330-300P2F", "A321-200P2F", "A321P2F", "A320P2F",
+        "MD-11F", "MD-11CF", "767-300F", "767-300ERF", "767-300BCF", "767-300BDSF",
+        "757-200F", "757-200SF", "757-200PCF", "737-800F", "737-800BCF", "737-800BDSF",
+        "737-400F", "737-400SF", "737-300F", "727-200F",
+        "ATR 72-600F", "ATR72F", "ATR 72F", "ATR 42F", "146-200QT", "146-300QT", "BAE 146 QT",
+        "E190F", "BELUGA",
     )
     if any(m in combined_u for m in explicit_freighter_models):
         return True
 
-    if re.search(r"\b(?:BCF|P2F|BDSF|FREIGHTER|FREIGHT|CARGO|SKYCARGO|ALL-CARGO|FEDEX|UPS|DHL|CARGOLUX|AEROLOGIC)\b", combined_u):
+    if re.search(
+        r"\b(?:BCF|P2F|BDSF|PCF|ERF|LRF|QT|FREIGHTER|FREIGHT|CARGO|SKYCARGO|ALL-CARGO|"
+        r"FEDEX|UPS|DHL|CARGOLUX|AEROLOGIC|AMAZON\s+AIR|PRIME\s+AIR|ATLAS\s+AIR|"
+        r"KALITTA|NIPPON\s+CARGO|POLAR\s+AIR|BELUGA)\b",
+        combined_u,
+    ):
         return True
 
     return False
+
+
+def _sim_title_matches_ofp_aircraft(sim_title, aircraft_icao="", base_type="", aircraft_name=""):
+    """
+    Returns True if a live MSFS aircraft/livery title (`sim_title`) plausibly belongs to the
+    same aircraft family as the SimBrief OFP (`aircraft_icao` / `base_type` / `aircraft_name`).
+    Handles real-world MSFS naming gaps such as ICAO 'B77L' vs title 'PMDG 777F FedEx' or
+    'A306' vs 'iniBuilds A300-600F'.
+    """
+    t_u = str(sim_title or "").strip().upper()
+    if not t_u:
+        return False
+    codes = [c for c in (str(aircraft_icao or "").strip().upper(), str(base_type or "").strip().upper()) if c]
+    name_u = str(aircraft_name or "").strip().upper()
+    family_tokens = set()
+    for code in codes:
+        if len(code) >= 3:
+            family_tokens.add(code[:3])
+        if code.startswith("B77"):
+            family_tokens.add("777")
+        elif code.startswith("B74"):
+            family_tokens.add("747")
+        elif code.startswith("B73") or code in ("B37M", "B38M", "B39M", "B3XM"):
+            family_tokens.add("737")
+        elif code.startswith("B75"):
+            family_tokens.add("757")
+        elif code.startswith("B76"):
+            family_tokens.add("767")
+        elif code.startswith("B78"):
+            family_tokens.add("787")
+        elif code.startswith("B72"):
+            family_tokens.add("727")
+        elif code.startswith("B71"):
+            family_tokens.add("717")
+        elif code.startswith("B70"):
+            family_tokens.add("707")
+        elif code.startswith("A30"):
+            family_tokens.update(("A300", "300"))
+        elif code.startswith("A310"):
+            family_tokens.update(("A310", "310"))
+        elif code in ("A318", "A319", "A320", "A321", "A19N", "A20N", "A21N"):
+            num_map = {"A318": "318", "A319": "319", "A19N": "319", "A320": "320", "A20N": "320", "A321": "321", "A21N": "321"}
+            family_tokens.add(num_map[code])
+        elif code.startswith("A33"):
+            family_tokens.update(("A330", "330"))
+        elif code.startswith("A34"):
+            family_tokens.update(("A340", "340"))
+        elif code.startswith("A35"):
+            family_tokens.update(("A350", "350"))
+        elif code.startswith("A38"):
+            family_tokens.update(("A380", "380"))
+        elif code.startswith("MD11"):
+            family_tokens.update(("MD11", "MD-11"))
+        elif code.startswith("DC10"):
+            family_tokens.update(("DC10", "DC-10"))
+        elif code.startswith("DC8"):
+            family_tokens.update(("DC8", "DC-8"))
+        elif code.startswith("AT7"):
+            family_tokens.update(("ATR 72", "ATR72", "AT7"))
+        elif code.startswith("AT4"):
+            family_tokens.update(("ATR 42", "ATR42", "AT4"))
+        elif code.startswith(("BA46", "B46")):
+            family_tokens.add("146")
+        elif code.startswith("C208"):
+            family_tokens.update(("208", "CARAVAN"))
+        elif code.startswith("C408"):
+            family_tokens.update(("408", "SKYCOURIER"))
+        elif code.startswith("E19"):
+            family_tokens.update(("190", "195"))
+    if name_u:
+        for num_m in re.findall(r"\b(?:7[0-8]7|3[0-8]0|31[89]|32[01]|146|19[05]|208|408)\b", name_u):
+            family_tokens.add(num_m)
+    return any(tok and tok in t_u for tok in family_tokens)
 
 def is_a380_aircraft(ac_icao, ac_name="", base_type=""):
     if not ac_icao: ac_icao = ""
@@ -2007,22 +2135,61 @@ KNOWN_A380_AIRPORTS = {
     "RCSS", "RCTP", "ZBAA", "ZGSZ", "ZSPD", "ZGHA", "ZPPP", "ZUCK", "NFFN"
 }
 
-def is_ga_ramp_gate(name, terminal="", g_type="", is_cargo=False):
+_CARGO_STAND_KW_RE = re.compile(
+    r"\b(?:cargo|freight(?:er)?|fret|frt\d*|cgo\d*|fedex|fdx\d*|dhl\d*|ups\d*|cargolux|"
+    r"post\d*|airmail|mail\s+(?:apron|ramp|center)|express\s+(?:apron|ramp|cargo|center))\b",
+    re.IGNORECASE,
+)
+
+
+def is_cargo_ramp_gate(name, terminal="", g_type="", is_cargo=False, airlines=None, extra_cargo_operators=None):
+    """
+    Returns True if a stand/gate is explicitly cargo-designated by BGL/GSX flag,
+    by cargo/freight/express-carrier stand or terminal keywords, or by having an
+    airline assignment exclusively composed of known cargo operators.
+    """
     if is_cargo:
+        return True
+    name_l = str(name or "").lower()
+    term_l = str(terminal or "").lower()
+    g_type_l = str(g_type or "").lower()
+
+    if "cargo" in g_type_l or "ramp_cargo" in g_type_l:
+        return True
+    if _CARGO_STAND_KW_RE.search(name_l):
+        return True
+    if term_l and _CARGO_STAND_KW_RE.search(term_l):
+        if not any(pk in term_l for pk in ("pax", "passenger", "charter")):
+            return True
+
+    if airlines:
+        cargo_ops = CARGO_AIRLINE_OPERATORS | set(extra_cargo_operators or ())
+        al_norm_set = {
+            normalize_airline_icao(c)
+            for c in airlines
+            if c and str(c).strip().upper() != "ANY"
+        }
+        al_norm_set.discard("")
+        if al_norm_set and al_norm_set.issubset(cargo_ops):
+            return True
+
+    return False
+
+
+def is_ga_ramp_gate(name, terminal="", g_type="", is_cargo=False):
+    if is_cargo or is_cargo_ramp_gate(name, terminal, g_type, is_cargo=is_cargo):
         return False
     name_lower = name.lower()
     term_lower = (terminal or '').lower()
     g_type_lower = (g_type or '').lower()
-    
-    if "cargo" in name_lower or "cargo" in term_lower or "cargo" in g_type_lower:
-        return False
 
     ga_biz_phrases = (
         "general aviation", "aviation generale", "aviation générale",
+        "aviation legere", "aviation légère", "aeroclub", "aéroclub", "aero club", "aéro-club",
         "business aviation", "aviation d'affaires", "affaires",
         "private", "small", "prop", "fbo", "vip", "executive",
         "royal terminal", "royal pavilion", "amiri", "presidential",
-        "state terminal", "aramco", "jetex",
+        "state terminal", "aramco", "jetex", "light aircraft", "ga apron",
     )
     for text in (name_lower, term_lower):
         if any(p in text for p in ga_biz_phrases):
@@ -2619,7 +2786,9 @@ class SimConnectManager:
 
         if icao and hasattr(self, "backend") and self.backend:
             coherent_map = getattr(self.backend, "coherent_airports", {}) or {}
-            for db in (coherent_map.get(icao), self.backend.data.get(icao), self.backend.builtin_data.get(icao)):
+            primary_dbs = [d for d in (coherent_map.get(icao), self.backend.data.get(icao)) if d and isinstance(d, dict)]
+            dbs_to_scan = primary_dbs if primary_dbs else ([self.backend.builtin_data.get(icao)] if self.backend.builtin_data.get(icao) else [])
+            for db in dbs_to_scan:
                 if not db or not isinstance(db, dict):
                     continue
                 for _, al_list in db.items():
@@ -3057,6 +3226,11 @@ class SimConnectManager:
                     except Exception as gsx_err:
                         self.gsx_dd = None
                         self._log(f"GSX LVar subscription warning: {gsx_err}")
+                    try:
+                        # Ensure no stale GSX Remote Control lock remains active from an interrupted session
+                        self.set_lvar("L:FSDT_GSX_SET_REMOTECONTROL", 0.0)
+                    except Exception:
+                        pass
                 except Exception as e:
                     self.connected = False
                     self.user_dd = None
@@ -3297,6 +3471,97 @@ BGL_PARKING_NAMES = {
     37: "Z"
 }
 
+_NON_ALIAS_WORDS = {
+    "TERMINAL", "TERM", "PIER", "CONCOURSE", "HALL", "APRON", "CARGO", "FREIGHT",
+    "DOMESTIC", "INTERNATIONAL", "SCHENGEN", "NON", "MARS", "HEAVY", "MEDIUM",
+    "LIGHT", "SMALL", "LARGE", "REMOTE", "NORTH", "SOUTH", "EAST", "WEST",
+    "CENTRAL", "MAIN", "GENERAL", "AVIATION", "MILITARY", "VIP", "DEICE", "DEICING",
+    "STAND", "GATE", "PARKING", "RAMP", "DOCK", "SPOT", "BAY", "NONE", "ANY",
+}
+
+_AIRCRAFT_ALIAS_RE = re.compile(
+    r'^(?:[AB]\d{3}[A-Z0-9]?|B7\d[0-9A-Z]|A3\d[0-9A-Z]|E1[79]\d|CRJ\d*|ATR\d*|MD\d{2}|DH8[A-D]?|Q400|F\d{2,3})$'
+)
+
+
+def _format_gsx_alias_label(raw_alias, msfs_stand="", prefer_gate_prefix=False):
+    """
+    Normalizes a GSX custom gate/stand alias (from `.ini` `customname` or `.py` `CustomizedName`)
+    and compares it against the immutable MSFS BGL `msfs_stand` designator.
+    Returns e.g. `'Gate C25'`, `'Gate 31'`, or `'31'`, or `''` when identical/invalid.
+    """
+    s = str(raw_alias or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r'\s+', ' ', s).strip(" -|()[]")
+    if not s:
+        return ""
+    explicit_gate_word = bool(re.match(r'^(?:VIP\s+)?GATES?\b', s, flags=re.IGNORECASE))
+    tok = re.sub(r'^(?:VIP\s+)?(?:GATES?|STANDS?|PARKING|RAMP|DOCK|SPOT|BAY)[\s_\-]+', '', s, flags=re.IGNORECASE).strip()
+    tok = re.sub(r'\s*\(.*$', '', tok).strip()
+    tok = re.sub(r'\s+-\s+.*$', '', tok).strip()
+    tok = re.sub(r'\s+MARS\b.*$', '', tok, flags=re.IGNORECASE).strip()
+    tok = re.sub(r'^([A-Za-z]{1,2})\s+(\d+[A-Za-z]*)$', r'\1\2', tok)
+    tok = re.sub(r'^(\d+)\s+([A-Za-z]+)$', r'\1\2', tok)
+    tok_u = tok.upper().strip()
+    if not tok_u or len(tok_u) > 10 or not any(ch.isdigit() for ch in tok_u):
+        return ""
+    if not re.match(r'^[A-Z0-9]+(?:\s+[A-Z0-9]+)?$', tok_u):
+        return ""
+    if tok_u in _NON_ALIAS_WORDS or _AIRCRAFT_ALIAS_RE.match(tok_u):
+        return ""
+    # Reject generic terminal labels like "T1", "T2E" when raw explicitly said "Terminal 1"
+    if re.match(r'^(?:TERMINAL|TERM|PIER|CONCOURSE|HALL|APRON|SATELLITE|SAT)\b', s, flags=re.IGNORECASE):
+        return ""
+    t_alias = clean_gate_token(tok_u)
+    t_msfs = clean_gate_token(msfs_stand)
+    if not t_alias or (t_msfs and t_alias == t_msfs):
+        return ""
+    if explicit_gate_word or prefer_gate_prefix:
+        return f"Gate {tok_u}"
+    return tok_u
+
+
+def _extract_alias_from_gsx_customname(customname_str, msfs_stand="", has_jetway=False):
+    """
+    Extracts a distinct GSX gate/stand alias from ANY GSX `.ini` `customname` or `.py` `CustomizedName`
+    string, supporting dual-label formats (`Stand 218 (Gate 31)`, `Gate C25 | Stand 218`,
+    `Terminal 1 | Gate C25`, `C25 | 105A`, `Gate 31`, `31`).
+    """
+    raw = str(customname_str or "").strip()
+    if not raw:
+        return ""
+    # 1. Parenthetical alias first: e.g. "Stand 218 (Gate C25)" or "105A (C25)"
+    for m_par in re.finditer(r'\(([^()]{1,28})\)', raw):
+        inner = m_par.group(1).strip()
+        if not inner:
+            continue
+        pref_g = bool(has_jetway or re.search(r'\bgate\b', inner, flags=re.IGNORECASE))
+        cand = _format_gsx_alias_label(inner, msfs_stand=msfs_stand, prefer_gate_prefix=pref_g)
+        if cand:
+            return cand
+
+    # 2. Pipe-separated segments: e.g. "Gate C25 | Stand 218" or "Terminal 1 | Gate C25" or "C25 | 105A"
+    segments = [seg.strip() for seg in raw.split("|") if seg.strip()]
+    # Prefer segments explicitly containing "Gate", then any non-terminal stand code differing from msfs_stand
+    for pass_explicit in (True, False):
+        for seg in segments:
+            seg_clean = re.sub(r'\[.*?\]', '', seg)
+            seg_clean = re.sub(r'^[>\-\s]+', '', seg_clean).strip()
+            if not seg_clean:
+                continue
+            has_gate_kw = bool(re.match(r'^(?:VIP\s+)?GATES?\b', seg_clean, flags=re.IGNORECASE))
+            if pass_explicit and not has_gate_kw:
+                continue
+            if re.match(r'^(?:TERMINAL|TERM|PIER|CONCOURSE|HALL|APRON|CARGO|GENERAL|MILITARY|SATELLITE|MAIN|REMOTE)\b', seg_clean, flags=re.IGNORECASE):
+                continue
+            pref_g = bool(has_gate_kw or has_jetway or re.match(r'^[A-Z]{1,2}\s*\d{1,3}[A-Z]?$', seg_clean, flags=re.IGNORECASE))
+            cand = _format_gsx_alias_label(seg_clean, msfs_stand=msfs_stand, prefer_gate_prefix=pref_g)
+            if cand:
+                return cand
+    return ""
+
+
 NON_AIRPORT_INI_PREFIXES = (
     "configuration.ini", "flywithlua.ini", "saveinitialassignments.ini",
     "fwl_prefs.ini", "en-us.ini", "fi-fi.ini", "swannsim"
@@ -3306,34 +3571,54 @@ def extract_icao_from_filename(filename):
     fn_lower = filename.lower()
     if any(fn_lower.startswith(p) for p in NON_AIRPORT_INI_PREFIXES):
         return None
-    base = filename[:-4] if fn_lower.endswith('.ini') else filename
+    m_gf = re.match(r'^gatefinder[_\-]([a-z0-9]{3,4})(?:\.(?:ini|py))?$', fn_lower)
+    if m_gf:
+        return m_gf.group(1).upper()
+    if fn_lower.endswith('.ini'):
+        base = filename[:-4]
+    elif fn_lower.endswith('.py'):
+        base = filename[:-3]
+    else:
+        base = filename
     first4 = base[:4].upper()
-    if len(first4) == 4 and first4.isalnum() and first4 != "SCOT":
+    if len(first4) == 4 and first4.isalnum() and first4 not in ("SCOT", "GATE", "FIND"):
         return first4
     # Try finding a 4-letter ICAO token separated by _ or -
     for token in re.split(r'[_\-\s]+', base.upper()):
-        if len(token) == 4 and token.isalnum() and token not in ("SCOT", "VBLE", "PROF", "TEST", "2020", "2024", "ASVD"):
+        if len(token) == 4 and token.isalnum() and token not in ("SCOT", "VBLE", "PROF", "TEST", "2020", "2024", "ASVD", "GATE", "FIND"):
             return token
     return None
 
-def convert_bgl_entry_to_gate_info(name_idx, number, ptype, radius, lat, lon, has_jw, airlines):
+def convert_bgl_entry_to_gate_info(name_idx, number, ptype, radius, lat, lon, has_jw, airlines, suffix_idx=0):
     if ptype in (12, 13): # FUEL, VEHICLES
         return None, []
-    prefix_letter = BGL_PARKING_NAMES.get(name_idx, "")
+    num_i = int(number)
+    prefix_letter = BGL_PARKING_NAMES.get(int(name_idx), "")
+    suffix_letter = BGL_PARKING_NAMES.get(int(suffix_idx), "") if 12 <= int(suffix_idx or 0) <= 37 else ""
     if prefix_letter in ("PARKING", "DOCK", ""):
-        name = f"{number}"
+        name = f"{num_i}{suffix_letter}"
     else:
-        name = f"{prefix_letter} {number}"
+        name = f"{prefix_letter} {num_i}{suffix_letter}"
+    msfs_compact = re.sub(r'^([A-Z]+)\s+(\d+[A-Z]*)$', r'\1\2', name.strip().upper())
 
     g_type = "GATE"
     is_cargo = False
     is_ga = False
     is_military = False
+    bgl_ramp_ga_large = False
+    al_clean = [a.strip().upper() for a in (airlines or []) if a and str(a).strip()]
 
     if ptype in (1, 2, 3, 4, 14):
         g_type = "STAND"
-        if ptype in (1, 2, 3):
+        if ptype in (1, 2):
             is_ga = True
+        elif ptype == 3:
+            # MSFS RAMP_GA_LARGE (radius >= 18m / wingspan >= 36m) is widely used at mixed civil/GA
+            # airports for walk-in commercial airliner stands; keep eligible for PAX while tagging for BizJet fallback.
+            if radius < 18.0 and not al_clean:
+                is_ga = True
+            else:
+                bgl_ramp_ga_large = True
     elif ptype == 5:
         g_type = "RAMP"
         is_cargo = True
@@ -3344,7 +3629,8 @@ def convert_bgl_entry_to_gate_info(name_idx, number, ptype, radius, lat, lon, ha
         g_type = "GATE"
     elif ptype == 11:
         g_type = "DOCK"
-        is_ga = True
+        if radius < 16.0 and not al_clean:
+            is_ga = True
 
     if ptype in (14, 15) or radius >= 35.0:
         wingspan = max(round(radius * 2.0, 2), 80.0)
@@ -3357,17 +3643,25 @@ def convert_bgl_entry_to_gate_info(name_idx, number, ptype, radius, lat, lon, ha
     else:
         wingspan = max(round(radius * 2.0, 2), 20.0)
 
-    al_clean = [a.strip().upper() for a in (airlines or []) if a and str(a).strip()]
     gate_info = {
         'name': name,
+        'raw_name': name,
+        'msfs_stand': msfs_compact,
+        'msfs_exact': True,
+        'name_idx': int(name_idx),
+        'number': num_i,
+        'suffix': suffix_letter,
+        'ptype': int(ptype),
+        'radius': round(float(radius or 0.0), 2),
         'wingspan': wingspan,
         'terminal': '',
         'type': g_type,
         'lat': lat,
         'lon': lon,
-        'has_jetway': bool(has_jw),
+        'has_jetway': bool(has_jw) or int(ptype) in (8, 9, 10, 15),
         'is_cargo': is_cargo,
         'is_ga': is_ga,
+        'bgl_ramp_ga_large': bgl_ramp_ga_large,
         'is_military': is_military,
         'airlines': al_clean
     }
@@ -3466,6 +3760,18 @@ class GateFinderBackend:
         self.taxi_router.bgl_geometry_provider = self._fetch_msfs_bgl_airport_geometry
         self.simconnect_manager = SimConnectManager(self)
         self.interop_hub = InteroperabilityHub(self, self.config)
+        self.gsx_generator = GSXProfileGenerator(self)
+        self._gsx_status_cache = {}
+        self._bgl_parking_index_cache = {}
+        self._upgrading_gf_icaos = set()
+        self._msfs_live_bgl_data = {}
+        self._msfs_live_bgl_raw_records = {}
+        self._msfs_live_bgl_queried_session = set()
+        self._msfs_live_bgl_retry_after = {}
+        self._msfs_live_bgl_retry_counts = {}
+        self._msfs_live_bgl_last_in_menu = None
+        self._msfs_live_bgl_inflight = set()
+        self._msfs_live_bgl_lock = threading.RLock()
         if not defer_heavy_init:
             self.ensure_initialized()
 
@@ -3582,29 +3888,186 @@ class GateFinderBackend:
         "LKPR": "Prague Václav Havel",
         "LHBP": "Budapest Ferenc Liszt",
         "LROP": "Bucharest Henri Coandă",
+        "EVRA": "Riga Intl",
+        "EYVI": "Vilnius International",
+        "EETN": "Tallinn Lennart Meri",
+        "EPKK": "Kraków John Paul II",
+        "EPGD": "Gdańsk Lech Wałęsa",
+        "EPKT": "Katowice International",
+        "EPWR": "Wrocław Copernicus",
+        "EPPO": "Poznań-Ławica",
+        "LZIB": "Bratislava M. R. Štefánik",
+        "LJLJ": "Ljubljana Jože Pučnik",
+        "LDZA": "Zagreb Franjo Tuđman",
+        "LDSP": "Split Saint Jerome",
+        "LDDU": "Dubrovnik Ruđer Bošković",
+        "LYBE": "Belgrade Nikola Tesla",
+        "LBSF": "Sofia Vasil Levski",
+        "LFRB": "Brest Bretagne",
+        "LFRN": "Rennes Bretagne",
+        "LFRD": "Dinard Bretagne",
+        "LFRK": "Caen Carpiquet",
+        "LFRG": "Deauville Normandie",
+        "LFRQ": "Quimper Bretagne",
+        "LFRH": "Lorient Bretagne Sud",
+        "LFBP": "Pau Pyrénées",
+        "LFBT": "Tarbes-Lourdes-Pyrénées",
+        "LFTH": "Toulon-Hyères",
+        "LFMP": "Perpignan Rivesaltes",
+        "LFTW": "Nîmes Alès Camargue",
+        "LFMU": "Béziers Cap d'Agde",
+        "LFLC": "Clermont-Ferrand Auvergne",
+        "LFLB": "Chambéry Savoie",
+        "LFLP": "Annecy Mont-Blanc",
+        "LFLS": "Grenoble Alpes Isère",
+        "EGNT": "Newcastle International",
+        "EGAA": "Belfast International",
+        "EGAC": "Belfast City",
+        "EGPD": "Aberdeen International",
+        "EGPE": "Inverness",
+        "EGFF": "Cardiff",
+        "EGHI": "Southampton",
+        "EGHH": "Bournemouth",
+        "EGGP": "Liverpool John Lennon",
+        "EGNX": "East Midlands",
+        "EGNM": "Leeds Bradford",
+        "EGMC": "London Southend",
+        "EICK": "Cork",
+        "EINN": "Shannon",
+        "EKBI": "Billund",
+        "EKYT": "Aalborg",
+        "ENBR": "Bergen Flesland",
+        "ENZV": "Stavanger Sola",
+        "ENVA": "Trondheim Værnes",
+        "ENTC": "Tromsø Langnes",
+        "ESSB": "Stockholm Bromma",
+        "ESGG": "Gothenburg Landvetter",
+        "ESMS": "Malmö",
+        "EFOU": "Oulu",
+        "EFRO": "Rovaniemi",
+        "EDDP": "Leipzig/Halle",
+        "EDDN": "Nuremberg",
+        "EDDW": "Bremen",
+        "EDDC": "Dresden",
+        "EDFH": "Frankfurt-Hahn",
+        "EDJA": "Memmingen",
+        "EDSB": "Karlsruhe/Baden-Baden",
+        "EDLV": "Weeze",
+        "EDLW": "Dortmund",
+        "EDDG": "Münster Osnabrück",
+        "LOWG": "Graz",
+        "LOWL": "Linz",
+        "LOWK": "Klagenfurt",
+        "LSZB": "Bern",
+        "LSZA": "Lugano",
+        "EHBK": "Maastricht Aachen",
+        "LIPH": "Treviso",
+        "LIEE": "Cagliari Elmas",
+        "LIEO": "Olbia Costa Smeralda",
+        "LIEA": "Alghero-Fertilia",
+        "LIMF": "Turin Caselle",
+        "LIMJ": "Genoa Cristoforo Colombo",
+        "LIPX": "Verona Villafranca",
+        "LIBD": "Bari Karol Wojtyła",
+        "LIBR": "Brindisi",
+        "LICA": "Lamezia Terme",
+        "LIPY": "Ancona",
+        "LIPQ": "Trieste",
+        "LEBB": "Bilbao",
+        "LEIB": "Ibiza",
+        "LEMH": "Menorca",
+        "LEST": "Santiago-Rosalía de Castro",
+        "LEVX": "Vigo",
+        "LEAS": "Asturias",
+        "LEXJ": "Santander Seve Ballesteros",
+        "LEJR": "Jerez",
+        "LEGR": "Granada Federico García Lorca",
+        "GCRR": "Lanzarote César Manrique",
+        "GCFV": "Fuerteventura",
+        "GCLA": "La Palma",
+        "LXGB": "Gibraltar International",
+        "LPPD": "Ponta Delgada João Paulo II",
+        "LGTS": "Thessaloniki Macedonia",
+        "LGIR": "Heraklion Nikos Kazantzakis",
+        "LGSR": "Santorini",
+        "LGMK": "Mykonos",
+        "LGRP": "Rhodes Diagoras",
+        "LGKR": "Corfu Ioannis Kapodistrias",
+        "LGKO": "Kos Hippocrates",
+        "LGZA": "Zakynthos",
+        "LMML": "Malta International",
+        "LCLK": "Larnaca International",
+        "LCPH": "Paphos International",
         "LTFM": "Istanbul",
+        "LTFJ": "Istanbul Sabiha Gökçen",
         "LTAI": "Antalya",
+        "LTAC": "Ankara Esenboğa",
+        "LTBJ": "Izmir Adnan Menderes",
+        "LTBS": "Dalaman",
+        "LTFE": "Milas-Bodrum",
+        "UUEE": "Moscow Sheremetyevo",
+        "UUDD": "Moscow Domodedovo",
+        "UUWW": "Moscow Vnukovo",
+        "ULLI": "Saint Petersburg Pulkovo",
         "OMDB": "Dubai International",
+        "OMDW": "Dubai Al Maktoum",
         "OMAA": "Abu Dhabi International",
+        "OMSJ": "Sharjah International",
         "OTHH": "Doha Hamad International",
+        "OERK": "Riyadh King Khalid",
+        "OEJN": "Jeddah King Abdulaziz",
+        "OEDF": "Dammam King Fahd",
+        "OKBK": "Kuwait International",
+        "OBBI": "Bahrain International",
+        "OOMS": "Muscat International",
+        "OJAI": "Amman Queen Alia",
+        "OLBA": "Beirut Rafic Hariri",
+        "LLBG": "Tel Aviv Ben Gurion",
+        "HECA": "Cairo International",
+        "HEGN": "Hurghada International",
+        "HESH": "Sharm El Sheikh",
+        "GMMN": "Casablanca Mohammed V",
+        "GMMX": "Marrakech Menara",
+        "GMAD": "Agadir Al Massira",
+        "GMTT": "Tangier Ibn Battouta",
+        "GMFF": "Fès-Saïss",
+        "GMME": "Rabat-Salé",
+        "DAAG": "Algiers Houari Boumediene",
+        "DAOO": "Oran Ahmed Ben Bella",
+        "DTTA": "Tunis Carthage",
+        "DTMB": "Monastir Habib Bourguiba",
+        "DTTJ": "Djerba Zarzis",
         "KJFK": "New York John F. Kennedy",
         "KEWR": "Newark Liberty International",
         "KLGA": "New York LaGuardia",
         "KBOS": "Boston Logan International",
         "KIAD": "Washington Dulles International",
+        "KDCA": "Washington Reagan National",
         "KATL": "Atlanta Hartsfield-Jackson",
         "KMIA": "Miami International",
         "KMCO": "Orlando International",
         "KORD": "Chicago O'Hare International",
         "KDFW": "Dallas/Fort Worth International",
+        "KIAH": "Houston George Bush Intercontinental",
         "KDEN": "Denver International",
         "KLAX": "Los Angeles International",
         "KSFO": "San Francisco International",
         "KLAS": "Las Vegas Harry Reid",
         "KSEA": "Seattle-Tacoma International",
+        "KPHX": "Phoenix Sky Harbor",
         "CYYZ": "Toronto Pearson International",
         "CYUL": "Montréal-Trudeau International",
         "CYVR": "Vancouver International",
+        "RJTT": "Tokyo Haneda",
+        "RJAA": "Tokyo Narita",
+        "RJBB": "Osaka Kansai",
+        "RKSI": "Seoul Incheon",
+        "VHHH": "Hong Kong International",
+        "WSSS": "Singapore Changi",
+        "VTBS": "Bangkok Suvarnabhumi",
+        "WMKK": "Kuala Lumpur International",
+        "YSSY": "Sydney Kingsford Smith",
+        "YMML": "Melbourne Tullamarine",
     }
 
     def get_airport_display_name(self, icao, raw_name=""):
@@ -3612,7 +4075,25 @@ class GateFinderBackend:
         if icao_u in self.OFFICIAL_AIRPORT_NAMES:
             return self.OFFICIAL_AIRPORT_NAMES[icao_u]
         s = str(raw_name or "").strip()
-        if not s:
+        if s.upper() == icao_u:
+            s = ""
+        if not s and icao_u:
+            cached_nm = str((getattr(self, "airport_names", None) or {}).get(icao_u) or "").strip()
+            if cached_nm and cached_nm.upper() != icao_u:
+                s = cached_nm
+        if not s and icao_u and hasattr(self, "taxi_router") and self.taxi_router:
+            try:
+                cd = (getattr(self.taxi_router, "memory_cache", None) or {}).get(icao_u)
+                if isinstance(cd, dict):
+                    c_nm = str(cd.get("airport_name") or cd.get("name") or "").strip()
+                    if c_nm and c_nm.upper() != icao_u:
+                        s = c_nm
+            except Exception:
+                pass
+        if not s and icao_u:
+            city_fb = self.get_airport_city(icao_u)
+            if city_fb and city_fb.upper() != icao_u:
+                return f"{city_fb} Airport"
             return ""
         s_title = s.title()
         # Expand SimBrief ARINC 424 13-character abbreviations
@@ -4358,7 +4839,132 @@ class GateFinderBackend:
         if norm_assigned_al:
             unique_codes.add(norm_assigned_al)
 
-        raw_stands = chart_data.get("stands") or []
+        raw_stands = list(chart_data.get("stands") or [])
+        stands_mutated = False
+        try:
+            bgl_recs_chart, bgl_src_chart = self._get_bgl_parking_index(icao_u)
+            allow_bgl_merge = bool(
+                bgl_recs_chart
+                and (
+                    bgl_src_chart in ("live_simconnect", "installed_bgl")
+                    or (bgl_src_chart == "default_db" and not self._has_third_party_scenery_for_airport(icao_u))
+                )
+            )
+            if allow_bgl_merge:
+                # If authoritative live/installed BGL stands arrived, drop any stale default_db ghost stands first
+                if bgl_src_chart in ("live_simconnect", "installed_bgl"):
+                    filtered_raw = [s for s in raw_stands if s.get("bgl_source") != "default_db"]
+                    if len(filtered_raw) != len(raw_stands):
+                        raw_stands = filtered_raw
+                        stands_mutated = True
+
+                # Build real-world OSM/GSX stand coordinates for <=25m dual-label pairing
+                osm_ref_pool = list(chart_data.get("osm_stands") or [])
+                if not osm_ref_pool:
+                    osm_ref_pool = [s for s in raw_stands if not s.get("bgl_source")]
+
+                existing_msfs_toks = set()
+                existing_pts = []
+                for ex_s in raw_stands:
+                    ex_la, ex_lo = ex_s.get("lat"), ex_s.get("lon")
+                    ex_m = clean_gate_token(ex_s.get("msfs_stand") or ex_s.get("ref") or "")
+                    if ex_m:
+                        existing_msfs_toks.add(ex_m)
+                    if ex_la is not None and ex_lo is not None:
+                        existing_pts.append((float(ex_la), float(ex_lo), ex_s))
+
+                for rec in bgl_recs_chart:
+                    r_lat, r_lon = rec.get("lat"), rec.get("lon")
+                    r_msfs = str(rec.get("msfs_stand") or "").strip()
+                    if not r_msfs or r_lat is None or r_lon is None:
+                        continue
+                    r_tok = clean_gate_token(r_msfs)
+                    # Check if an existing chart stand already sits at this exact BGL stand (<= 16m)
+                    near_ex = None
+                    best_ex_d = 16.0
+                    for ex_la, ex_lo, ex_obj in existing_pts:
+                        dm = haversine(float(r_lat), float(r_lon), ex_la, ex_lo)
+                        if dm <= best_ex_d:
+                            best_ex_d = dm
+                            near_ex = ex_obj
+                    if near_ex is not None:
+                        # Authoritative BGL stand upgrades existing OSM stand's msfs_stand while preserving its real-world OSM gate alias
+                        if bgl_src_chart in ("live_simconnect", "installed_bgl") or not near_ex.get("msfs_stand"):
+                            orig_ref_ex = str(near_ex.get("ref") or "").strip()
+                            if near_ex.get("msfs_stand") != r_msfs:
+                                near_ex["msfs_stand"] = r_msfs
+                                near_ex["raw_name"] = rec.get("raw_name") or r_msfs
+                                near_ex["bgl_source"] = bgl_src_chart
+                                stands_mutated = True
+                            if orig_ref_ex and not near_ex.get("gsx_alias"):
+                                al_ex = _format_gsx_alias_label(
+                                    orig_ref_ex,
+                                    msfs_stand=r_msfs,
+                                    prefer_gate_prefix=bool(rec.get("has_jetway") or near_ex.get("has_jetway")),
+                                )
+                                if al_ex:
+                                    near_ex["gsx_alias"] = al_ex
+                                    near_ex["gate_alias"] = al_ex
+                                    stands_mutated = True
+                        continue
+
+                    # Pair with any real-world OSM gate alias within <= 25m (if not already claimed by a closer BGL stand)
+                    pair_alias = ""
+                    pair_term = ""
+                    best_od = 25.0
+                    for ost in osm_ref_pool:
+                        ola, olo = ost.get("lat"), ost.get("lon")
+                        if ola is None or olo is None:
+                            continue
+                        od = haversine(float(r_lat), float(r_lon), float(ola), float(olo))
+                        if od <= best_od:
+                            best_od = od
+                            oref_c = str(ost.get("ref") or "").strip()
+                            pair_alias = _format_gsx_alias_label(oref_c, msfs_stand=r_msfs, prefer_gate_prefix=bool(rec.get("has_jetway") or ost.get("has_jetway")))
+                            pair_term = str(ost.get("terminal") or "").strip()
+
+                    ptype_r = int(rec.get("ptype") or 0)
+                    rad_r = float(rec.get("radius") or 18.0)
+                    is_ga_r = bool(ptype_r in (1, 2) or (ptype_r == 3 and rad_r < 18.0) or (ptype_r == 11 and rad_r < 16.0))
+                    is_cargo_r = bool(ptype_r == 5)
+                    is_mil_r = bool(ptype_r in (6, 7))
+                    ws_r = max(round(rad_r * 2.0, 1), 20.0)
+                    disp_r = f"{r_msfs} ({pair_alias})" if pair_alias else r_msfs
+                    new_st = {
+                        "ref": r_msfs,
+                        "msfs_stand": r_msfs,
+                        "raw_name": rec.get("raw_name") or r_msfs,
+                        "display_label": disp_r,
+                        "lat": round(float(r_lat), 6),
+                        "lon": round(float(r_lon), 6),
+                        "terminal": pair_term or ("Cargo Apron" if is_cargo_r else ("Military Apron" if is_mil_r else ("General Aviation Apron" if is_ga_r else ""))),
+                        "has_jetway": bool(rec.get("has_jetway", False)),
+                        "is_ga": is_ga_r,
+                        "is_cargo": is_cargo_r,
+                        "is_military": is_mil_r,
+                        "ptype": ptype_r,
+                        "radius": round(rad_r, 2),
+                        "wingspan": ws_r,
+                        "bgl_source": bgl_src_chart,
+                        "airlines": [],
+                        "gsx_airlines": [],
+                    }
+                    if rec.get("heading") is not None:
+                        new_st["heading"] = rec["heading"]
+                    if pair_alias:
+                        new_st["gsx_alias"] = pair_alias
+                        new_st["gate_alias"] = pair_alias
+                    raw_stands.append(new_st)
+                    existing_pts.append((float(r_lat), float(r_lon), new_st))
+                    if r_tok:
+                        existing_msfs_toks.add(r_tok)
+                    stands_mutated = True
+
+                if stands_mutated:
+                    chart_data["stands"] = raw_stands
+        except Exception:
+            pass
+
         for st in raw_stands:
             s_ref = str(st.get("ref") or "")
             term = infer_airport_stand_terminal(icao_u, s_ref, st.get("terminal", ""))
@@ -4408,6 +5014,71 @@ class GateFinderBackend:
             st["airlines"] = als[:2]
             for a_c in st["airlines"]:
                 unique_codes.add(a_c)
+
+        # Attach BGL-first msfs_stand / gsx_alias / display_label onto every chart stand for map tags & tooltips
+        try:
+            coh_map = (getattr(self, "coherent_airports", None) or {}).get(icao_u) or {}
+            gsx_map = self.data.get(icao_u) or {}
+            known_stands = []
+            seen_k = set()
+            for src_db in (coh_map, gsx_map):
+                for g_l in src_db.values():
+                    for gm in g_l:
+                        gk = (gm.get("msfs_stand") or gm.get("raw_name") or gm.get("name"), gm.get("lat"), gm.get("lon"))
+                        if gk not in seen_k:
+                            seen_k.add(gk)
+                            known_stands.append(gm)
+            for st in raw_stands:
+                s_ref_cur = str(st.get("ref") or "").strip()
+                s_lat, s_lon = st.get("lat"), st.get("lon")
+                matched_gm = None
+                if s_lat is not None and s_lon is not None and known_stands:
+                    best_gd = 25.0
+                    for gm in known_stands:
+                        glat, glon = gm.get("lat"), gm.get("lon")
+                        if glat is not None and glon is not None:
+                            dm = haversine(float(s_lat), float(s_lon), float(glat), float(glon))
+                            if dm <= best_gd:
+                                best_gd = dm
+                                matched_gm = gm
+                if matched_gm is None and s_ref_cur and known_stands:
+                    s_tok_c = clean_gate_token(s_ref_cur)
+                    for gm in known_stands:
+                        if s_tok_c and s_tok_c in (
+                            clean_gate_token(gm.get("msfs_stand", "")),
+                            clean_gate_token(gm.get("raw_name", "")),
+                            clean_gate_token(gm.get("name", "")),
+                            clean_gate_token(gm.get("osm_ref", "")),
+                        ):
+                            matched_gm = gm
+                            break
+                st_meta_eff = matched_gm if matched_gm is not None else (st if (st.get("msfs_stand") or st.get("gsx_alias") or st.get("gate_alias")) else None)
+                disp_info = self._compute_stand_display_fields(
+                    icao_u,
+                    s_ref_cur,
+                    g_meta=st_meta_eff,
+                    lat=s_lat,
+                    lon=s_lon,
+                )
+                msfs_s = disp_info.get("msfs_stand") or ""
+                alias_s = disp_info.get("gsx_alias") or ""
+                if msfs_s:
+                    st["msfs_stand"] = msfs_s
+                if alias_s:
+                    st["gsx_alias"] = alias_s
+                    st["gate_alias"] = alias_s
+                else:
+                    st.pop("gsx_alias", None)
+                if disp_info.get("gate_display"):
+                    if st.get("display_label") != disp_info["gate_display"]:
+                        stands_mutated = True
+                    st["display_label"] = disp_info["gate_display"]
+        except Exception:
+            pass
+
+        if stands_mutated:
+            chart_data.pop("_render_cache", None)
+            chart_data["_stand_rev"] = int(chart_data.get("_stand_rev") or 0) + 1
 
         # Attach brand styles dictionary onto chart_data so In-Game Panel VR can draw instant vector pills while PNGs load
         brand_map = {}
@@ -4685,17 +5356,27 @@ class GateFinderBackend:
     def _load_builtin_db(self):
         import zlib
         self.builtin_data = {}
+        self.builtin_runways = {}
         db_path = self._get_resource_file("default_airports_db.bin")
         if not db_path:
             return
+        stand_coords_map = {}
         try:
             with open(db_path, "rb") as f:
                 raw_json = zlib.decompress(f.read()).decode("utf-8")
                 raw_db = json.loads(raw_json)
+            rwy_dict = raw_db.get("_runways")
+            if isinstance(rwy_dict, dict):
+                self.builtin_runways = rwy_dict
             for icao, compact_list in raw_db.items():
+                if str(icao).startswith("_") or not isinstance(compact_list, list):
+                    continue
                 icao_dict = {}
+                pts_list = []
                 for entry in compact_list:
                     name_idx, number, ptype, radius, lat, lon, has_jw, airlines = entry
+                    if lat is not None and lon is not None:
+                        pts_list.append((float(lat), float(lon)))
                     gate_info, al_list = convert_bgl_entry_to_gate_info(
                         name_idx, number, ptype, radius, lat, lon, has_jw, airlines
                     )
@@ -4712,34 +5393,158 @@ class GateFinderBackend:
                         icao_dict['ANY'].append(gate_info)
                 if icao_dict:
                     self.builtin_data[icao] = icao_dict
+                if pts_list:
+                    stand_coords_map[str(icao).strip().upper()] = pts_list
         except Exception as e:
             print(f"Error loading default_airports_db.bin: {e}")
         self._static_builtin_icaos = set(self.builtin_data.keys())
         self._msfs_live_bgl_icaos = set()
+        self._load_msfs_live_bgl_disk_cache()
+        if hasattr(self, "taxi_router") and self.taxi_router is not None:
+            self.taxi_router.builtin_runways = self.builtin_runways
+            self.taxi_router.builtin_stands_coords = stand_coords_map
+            self.taxi_router._builtin_db_loaded = True
 
-    def _ensure_msfs_live_bgl_stands(self, icao):
+    def _get_msfs_live_bgl_cache_path(self):
+        base_dir = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.abspath(".")
+        cache_dir = os.path.join(base_dir, "cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        return os.path.join(cache_dir, "msfs_live_bgl_parkings_v1.json")
+
+    def _hydrate_msfs_live_bgl_entries(self, icao_u, raw_entries):
+        """
+        Converts compact live MSFS SimConnect TAXI_PARKING records
+        `[name_idx, number, suffix_idx, ptype, radius, lat, lon, heading]`
+        into normalized `gate_info` objects and installs them into `self._msfs_live_bgl_data[icao_u]`
+        and `self.builtin_data[icao_u]`.
+        """
+        if not icao_u or not isinstance(raw_entries, list) or not raw_entries:
+            return False
+        icao_dict = {"ANY": []}
+        seen_keys = set()
+        # Sort standard aircraft parking stands ahead of fuel boxes (ptype == 12)
+        sorted_entries = sorted(raw_entries, key=lambda x: (1 if int(x[3]) == 12 else 0, int(x[1])))
+        for item in sorted_entries:
+            try:
+                pname, pnum, psfx, ptype, rad, p_lat, p_lon, p_hdg = item
+            except Exception:
+                continue
+            ptype_i = int(ptype)
+            if ptype_i == 13:
+                continue
+            ptype_conv = 2 if ptype_i == 12 else ptype_i
+            has_jw = bool(ptype_i in (8, 9, 10, 15))
+            gate_info, _ = convert_bgl_entry_to_gate_info(
+                int(pname), int(pnum), ptype_conv, float(rad), float(p_lat), float(p_lon), has_jw, [], suffix_idx=int(psfx)
+            )
+            if not gate_info:
+                continue
+            g_name = str(gate_info["name"]).strip()
+            k_dup = (g_name.upper(), round(float(p_lat), 5), round(float(p_lon), 5))
+            if k_dup in seen_keys:
+                continue
+            seen_keys.add(k_dup)
+            gate_info["name"] = g_name
+            gate_info["raw_name"] = g_name
+            gate_info["heading"] = round(float(p_hdg) % 360.0, 1)
+            gate_info["is_fuel_box"] = bool(ptype_i == 12)
+            gate_info["bgl_source"] = "live_simconnect"
+            icao_dict["ANY"].append(gate_info)
+
+        if not icao_dict["ANY"]:
+            return False
+
+        with self._msfs_live_bgl_lock:
+            self._msfs_live_bgl_raw_records[icao_u] = [list(x) for x in raw_entries]
+            self._msfs_live_bgl_data[icao_u] = icao_dict
+            self.builtin_data[icao_u] = icao_dict
+            self._msfs_live_bgl_icaos.add(icao_u)
+            self._bgl_parking_index_cache.pop(icao_u, None)
+            for k_osm in [k for k in list(self.osm_cache.keys()) if k == icao_u or k.startswith(f"{icao_u}_")]:
+                self.osm_cache.pop(k_osm, None)
+            if hasattr(self, "coherent_airports"):
+                self.coherent_airports.pop(icao_u, None)
+        return True
+
+    def _load_msfs_live_bgl_disk_cache(self):
+        try:
+            cp = self._get_msfs_live_bgl_cache_path()
+            if not os.path.isfile(cp):
+                return
+            with open(cp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            airports = data.get("airports") if isinstance(data.get("airports"), dict) else {}
+            for ic, entries in airports.items():
+                icu = str(ic or "").strip().upper()
+                if 3 <= len(icu) <= 4 and isinstance(entries, list) and entries:
+                    self._hydrate_msfs_live_bgl_entries(icu, entries)
+        except Exception:
+            pass
+
+    def _save_msfs_live_bgl_disk_cache(self):
+        try:
+            cp = self._get_msfs_live_bgl_cache_path()
+            with self._msfs_live_bgl_lock:
+                payload = {
+                    "version": 1,
+                    "airports": dict(self._msfs_live_bgl_raw_records),
+                }
+            tmp_p = cp + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as f:
+                json.dump(payload, f, separators=(",", ":"))
+            os.replace(tmp_p, cp)
+        except Exception:
+            pass
+
+    def _ensure_msfs_live_bgl_stands(self, icao, force_query=False):
         """
         Queries MSFS 2020/2024 directly in memory via SimConnect_RequestFacilityData
-        (TAXI_PARKING) when `icao` is a small/default airport not present in GSX (`self.data`)
-        and not already present in the 931 commercial airports of `default_airports_db.bin`.
-        Guarantees 100% zero regression on existing commercial/GSX airports while providing
-        all native MSFS white-dot parking positions (e.g. LFBJ's 3 stands, LFMD's 59 stands).
+        (OPEN AIRPORT / OPEN TAXI_PARKING / TYPE, NUMBER, NAME, SUFFIX, BIAS_X, BIAS_Z, HEADING, RADIUS)
+        for ANY airport (streamed MSFS 2024 default airports like EVRA PARKING 479 / 502 / 503,
+        World Hub updates, encrypted Marketplace sceneries, and GA fields) so GateFinder ALWAYS
+        matches 100% of active MSFS World Map parking stands instead of stale MSFS 2020 `default_airports_db.bin`.
         """
         icao_u = str(icao or "").strip().upper()
         if not icao_u or len(icao_u) < 3:
             return False
-        if not hasattr(self, "_static_builtin_icaos"):
-            self._static_builtin_icaos = set(self.builtin_data.keys())
         if not hasattr(self, "_msfs_live_bgl_icaos"):
             self._msfs_live_bgl_icaos = set()
-        if icao_u in self.data or icao_u in self._static_builtin_icaos:
-            return False
-        if icao_u in self._msfs_live_bgl_icaos:
-            return True
+        if not hasattr(self, "_msfs_live_bgl_queried_session"):
+            self._msfs_live_bgl_queried_session = set()
+        if not hasattr(self, "_msfs_live_bgl_retry_after"):
+            self._msfs_live_bgl_retry_after = {}
+        if not hasattr(self, "_msfs_live_bgl_retry_counts"):
+            self._msfs_live_bgl_retry_counts = {}
+        if not force_query and icao_u in self._msfs_live_bgl_queried_session:
+            return icao_u in self._msfs_live_bgl_icaos
+
+        sc_mgr = getattr(self, "simconnect_manager", None)
+        def _sc_log(msg):
+            try:
+                if sc_mgr and hasattr(sc_mgr, "_log"):
+                    sc_mgr._log(f"[SimConnect Facility] {msg}")
+            except Exception:
+                pass
+
+        if not force_query:
+            if not sc_mgr or not getattr(sc_mgr, "connected", False):
+                return icao_u in self._msfs_live_bgl_icaos
+            # In MSFS 2024, facility data for cloud-streamed airports is often empty while sitting in the Main Menu.
+            # Wait until the user has entered an active flight/cockpit instead of blacklisting the airport!
+            if getattr(sc_mgr, "in_menu", False):
+                return icao_u in self._msfs_live_bgl_icaos
+            now_ts = time.time()
+            if now_ts < float(self._msfs_live_bgl_retry_after.get(icao_u, 0.0)):
+                return icao_u in self._msfs_live_bgl_icaos
+            if int(self._msfs_live_bgl_retry_counts.get(icao_u, 0)) >= 4:
+                return icao_u in self._msfs_live_bgl_icaos
 
         dll_path = self._get_resource_file("SimConnect_MSFS.dll")
         if not dll_path or not os.path.isfile(dll_path):
             for cand_dll in (
+                r"C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll",
                 os.path.expandvars(r"%LOCALAPPDATA%\LAND3.vRAAS\current\SDK2024\SimConnect.dll"),
                 r"D:\MSFS_Utility\MSFS_Addons_Linker\Simconnect_2024\SimConnect.dll",
             ):
@@ -4747,7 +5552,8 @@ class GateFinderBackend:
                     dll_path = cand_dll
                     break
         if not dll_path or not os.path.isfile(dll_path):
-            return False
+            _sc_log(f"SimConnect_MSFS.dll not found for {icao_u}")
+            return icao_u in self._msfs_live_bgl_icaos
 
         try:
             import math
@@ -4755,64 +5561,172 @@ class GateFinderBackend:
             from ctypes import wintypes
 
             if not hasattr(self, "_msfs_facility_dll") or self._msfs_facility_dll is None:
-                self._msfs_facility_dll = ctypes.WinDLL(dll_path)
+                sc_dll = ctypes.WinDLL(dll_path)
+                # Explicit 64-bit-safe argtypes/restype bindings
+                try:
+                    sc_dll.SimConnect_Open.argtypes = [
+                        ctypes.POINTER(wintypes.HANDLE),
+                        ctypes.c_char_p,
+                        wintypes.HWND,
+                        wintypes.DWORD,
+                        wintypes.HANDLE,
+                        wintypes.DWORD,
+                    ]
+                    sc_dll.SimConnect_Open.restype = ctypes.c_long
+                    sc_dll.SimConnect_Close.argtypes = [wintypes.HANDLE]
+                    sc_dll.SimConnect_Close.restype = ctypes.c_long
+                    sc_dll.SimConnect_AddToFacilityDefinition.argtypes = [
+                        wintypes.HANDLE,
+                        wintypes.DWORD,
+                        ctypes.c_char_p,
+                    ]
+                    sc_dll.SimConnect_AddToFacilityDefinition.restype = ctypes.c_long
+                    sc_dll.SimConnect_RequestFacilityData.argtypes = [
+                        wintypes.HANDLE,
+                        wintypes.DWORD,
+                        wintypes.DWORD,
+                        ctypes.c_char_p,
+                        ctypes.c_char_p,
+                    ]
+                    sc_dll.SimConnect_RequestFacilityData.restype = ctypes.c_long
+                    if hasattr(sc_dll, "SimConnect_RequestFacilityData_EX1"):
+                        sc_dll.SimConnect_RequestFacilityData_EX1.argtypes = [
+                            wintypes.HANDLE,
+                            wintypes.DWORD,
+                            wintypes.DWORD,
+                            ctypes.c_char_p,
+                            ctypes.c_char_p,
+                            ctypes.c_char,
+                        ]
+                        sc_dll.SimConnect_RequestFacilityData_EX1.restype = ctypes.c_long
+                    sc_dll.SimConnect_GetNextDispatch.argtypes = [
+                        wintypes.HANDLE,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(wintypes.DWORD),
+                    ]
+                    sc_dll.SimConnect_GetNextDispatch.restype = ctypes.c_long
+                except Exception:
+                    pass
+                self._msfs_facility_dll = sc_dll
             sc = self._msfs_facility_dll
 
             h_sc = wintypes.HANDLE()
             hr = sc.SimConnect_Open(ctypes.byref(h_sc), b"GateFinder_Facility", None, 0, None, 0)
             if hr != 0:
-                return False
+                _sc_log(f"SimConnect_Open failed for {icao_u}: hr=0x{hr & 0xFFFFFFFF:08X}")
+                self._msfs_live_bgl_retry_after[icao_u] = time.time() + 15.0
+                return icao_u in self._msfs_live_bgl_icaos
 
-            raw_parkings = []
-            apt_lat, apt_lon = None, None
-            try:
-                def_id = 5001
+            class _SC_RECV(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("dwVersion", wintypes.DWORD),
+                    ("dwID", wintypes.DWORD),
+                ]
+
+            def _run_facility_query(use_suffix=True, use_ex1=False, def_id=5001, req_id=9001, timeout_s=3.5):
                 fields = (
-                    b"OPEN AIRPORT",
-                    b"LATITUDE",
-                    b"LONGITUDE",
-                    b"OPEN TAXI_PARKING",
-                    b"TYPE",
-                    b"NUMBER",
-                    b"NAME",
-                    b"BIAS_X",
-                    b"BIAS_Z",
-                    b"HEADING",
-                    b"RADIUS",
-                    b"CLOSE TAXI_PARKING",
-                    b"CLOSE AIRPORT",
+                    (
+                        b"OPEN AIRPORT",
+                        b"LATITUDE",
+                        b"LONGITUDE",
+                        b"OPEN TAXI_PARKING",
+                        b"TYPE",
+                        b"NUMBER",
+                        b"NAME",
+                        b"SUFFIX",
+                        b"BIAS_X",
+                        b"BIAS_Z",
+                        b"HEADING",
+                        b"RADIUS",
+                        b"CLOSE TAXI_PARKING",
+                        b"CLOSE AIRPORT",
+                    )
+                    if use_suffix
+                    else (
+                        b"OPEN AIRPORT",
+                        b"LATITUDE",
+                        b"LONGITUDE",
+                        b"OPEN TAXI_PARKING",
+                        b"TYPE",
+                        b"NUMBER",
+                        b"NAME",
+                        b"BIAS_X",
+                        b"BIAS_Z",
+                        b"HEADING",
+                        b"RADIUS",
+                        b"CLOSE TAXI_PARKING",
+                        b"CLOSE AIRPORT",
+                    )
                 )
                 for fld in fields:
-                    sc.SimConnect_AddToFacilityDefinition(h_sc, def_id, fld)
-                if sc.SimConnect_RequestFacilityData(h_sc, def_id, 9001, icao_u.encode("ascii", errors="ignore"), b"") == 0:
-                    class _SC_RECV(ctypes.Structure):
-                        _fields_ = [
-                            ("dwSize", wintypes.DWORD),
-                            ("dwVersion", wintypes.DWORD),
-                            ("dwID", wintypes.DWORD),
-                        ]
+                    hr_add = sc.SimConnect_AddToFacilityDefinition(h_sc, def_id, fld)
+                    if hr_add != 0:
+                        return [], False, f"AddToFacilityDefinition({fld!r}) hr=0x{hr_add & 0xFFFFFFFF:08X}"
 
-                    p_data = ctypes.POINTER(_SC_RECV)()
-                    cb_data = wintypes.DWORD()
-                    t0 = time.time()
-                    while time.time() - t0 < 0.65:
-                        if sc.SimConnect_GetNextDispatch(h_sc, ctypes.byref(p_data), ctypes.byref(cb_data)) == 0:
-                            dw_id = int(p_data.contents.dwID)
-                            if dw_id == 28:  # SIMCONNECT_RECV_ID_FACILITY_DATA
-                                raw = ctypes.string_at(p_data, int(p_data.contents.dwSize))
+                icao_b = icao_u.encode("ascii", errors="ignore")
+                if use_ex1 and hasattr(sc, "SimConnect_RequestFacilityData_EX1"):
+                    hr_req = sc.SimConnect_RequestFacilityData_EX1(h_sc, def_id, req_id, icao_b, b"", b"A")
+                else:
+                    hr_req = sc.SimConnect_RequestFacilityData(h_sc, def_id, req_id, icao_b, b"")
+                if hr_req != 0:
+                    return [], False, f"RequestFacilityData(ex1={use_ex1}) hr=0x{hr_req & 0xFFFFFFFF:08X}"
+
+                res_parkings = []
+                apt_lat_q, apt_lon_q = None, None
+                ended = False
+                exc_info = ""
+                p_data = ctypes.POINTER(_SC_RECV)()
+                cb_data = wintypes.DWORD()
+                t0 = time.time()
+                while time.time() - t0 < timeout_s:
+                    if sc.SimConnect_GetNextDispatch(h_sc, ctypes.byref(p_data), ctypes.byref(cb_data)) == 0:
+                        dw_id = int(p_data.contents.dwID)
+                        dw_sz = int(p_data.contents.dwSize)
+                        if dw_id == 1:  # SIMCONNECT_RECV_ID_EXCEPTION
+                            raw_e = ctypes.string_at(p_data, max(dw_sz, 24))
+                            if len(raw_e) >= 24:
+                                exc_code, send_id, exc_idx = struct.unpack_from("<III", raw_e, 12)
+                                exc_info = f"SimConnectException(code={exc_code}, send={send_id}, idx={exc_idx})"
+                            else:
+                                exc_info = "SimConnectException"
+                            break
+                        elif dw_id == 28:  # SIMCONNECT_RECV_ID_FACILITY_DATA
+                            raw = ctypes.string_at(p_data, dw_sz)
+                            if len(raw) >= 40:
+                                rec_type = struct.unpack_from("<I", raw, 24)[0]
                                 payload = raw[40:]
-                                if len(payload) == 16:
-                                    apt_lat, apt_lon = struct.unpack("<dd", payload)
-                                elif len(payload) == 28 and apt_lat is not None and apt_lon is not None:
-                                    ptype, pnum, pname, bx, bz, hdg, rad = struct.unpack("<iiiffff", payload)
-                                    if ptype != 13:  # Exclude ground vehicle staging (13); keep aircraft & fuel box stands
-                                        p_lat = apt_lat + (bz / 111111.0)
-                                        p_lon = apt_lon + (bx / (111111.0 * max(0.1, math.cos(math.radians(apt_lat)))))
-                                        raw_parkings.append((pname, pnum, ptype, rad, round(p_lat, 6), round(p_lon, 6), round(float(hdg) % 360.0, 1)))
-                            elif dw_id == 29:  # SIMCONNECT_RECV_ID_FACILITY_DATA_END
-                                break
-                        else:
-                            time.sleep(0.005)
+                                if (rec_type == 0 or (apt_lat_q is None and len(payload) == 16)) and len(payload) >= 16:
+                                    apt_lat_q, apt_lon_q = struct.unpack_from("<dd", payload, 0)
+                                elif apt_lat_q is not None and apt_lon_q is not None and (rec_type == 15 or len(payload) in (28, 32)):
+                                    if use_suffix and len(payload) >= 32:
+                                        ptype, pnum, pname, psfx, bx, bz, hdg, rad = struct.unpack_from("<iIiiffff", payload, 0)
+                                    elif len(payload) >= 28:
+                                        ptype, pnum, pname, bx, bz, hdg, rad = struct.unpack_from("<iIiffff", payload, 0)
+                                        psfx = 0
+                                    else:
+                                        continue
+                                    if int(ptype) != 13:
+                                        p_lat = apt_lat_q + (bz / 111132.95)
+                                        p_lon = apt_lon_q + (bx / (111319.49 * max(0.1, math.cos(math.radians(apt_lat_q)))))
+                                        res_parkings.append([int(pname), int(pnum), int(psfx), int(ptype), round(float(rad), 2), round(p_lat, 6), round(p_lon, 6), round(float(hdg) % 360.0, 1)])
+                        elif dw_id == 29:  # SIMCONNECT_RECV_ID_FACILITY_DATA_END
+                            ended = True
+                            break
+                    else:
+                        time.sleep(0.004)
+                return res_parkings, ended, exc_info
+
+            raw_parkings = []
+            got_end = False
+            diag_err = ""
+            try:
+                raw_parkings, got_end, diag_err = _run_facility_query(use_suffix=True, use_ex1=False, def_id=5001, req_id=9001, timeout_s=3.5)
+                if not raw_parkings and diag_err:
+                    _sc_log(f"{icao_u} 8-field SUFFIX query issue ({diag_err}) -> retrying 7-field fallback")
+                    raw_parkings, got_end, diag_err = _run_facility_query(use_suffix=False, use_ex1=False, def_id=5003, req_id=9003, timeout_s=3.0)
+                if not raw_parkings and hasattr(sc, "SimConnect_RequestFacilityData_EX1"):
+                    raw_parkings, got_end, diag_err = _run_facility_query(use_suffix=True, use_ex1=True, def_id=5004, req_id=9004, timeout_s=2.5)
             finally:
                 try:
                     sc.SimConnect_Close(h_sc)
@@ -4820,44 +5734,99 @@ class GateFinderBackend:
                     pass
 
             if not raw_parkings:
-                return False
+                # NEVER permanently blacklist an airport on an empty response (MSFS 2024 may still be streaming it!)
+                self._msfs_live_bgl_retry_counts[icao_u] = int(self._msfs_live_bgl_retry_counts.get(icao_u, 0)) + 1
+                self._msfs_live_bgl_retry_after[icao_u] = time.time() + 20.0
+                _sc_log(f"{icao_u} returned 0 TAXI_PARKING records (ended={got_end}, err={diag_err or 'none'}, retry #{self._msfs_live_bgl_retry_counts[icao_u]})")
+                return icao_u in self._msfs_live_bgl_icaos
 
-            icao_dict = {"ANY": []}
-            seen_names = set()
-            # Sort so standard aircraft parking stands (ptype != 12) take name precedence over fuel boxes (ptype == 12)
-            raw_parkings.sort(key=lambda x: (1 if x[2] == 12 else 0, x[1]))
-            for pname, pnum, ptype, rad, p_lat, p_lon, p_hdg in raw_parkings:
-                ptype_conv = 2 if ptype == 12 else ptype
-                gate_info, _ = convert_bgl_entry_to_gate_info(
-                    pname, pnum, ptype_conv, rad, p_lat, p_lon, False, []
-                )
-                if not gate_info:
-                    continue
-                g_name = str(gate_info["name"]).strip()
-                if g_name in seen_names:
-                    if ptype == 12:
-                        g_name = f"FUEL {pnum}" if f"FUEL {pnum}" not in seen_names else f"{g_name}F"
-                    else:
-                        continue
-                seen_names.add(g_name)
-                gate_info["name"] = g_name
-                gate_info["heading"] = p_hdg
-                gate_info["is_fuel_box"] = bool(ptype == 12)
-                icao_dict["ANY"].append(gate_info)
-
-            if not icao_dict["ANY"]:
-                return False
-
-            self.builtin_data[icao_u] = icao_dict
-            self._msfs_live_bgl_icaos.add(icao_u)
-            for k_osm in [k for k in list(self.osm_cache.keys()) if k == icao_u or k.startswith(f"{icao_u}_")]:
-                self.osm_cache.pop(k_osm, None)
-            if hasattr(self, "coherent_airports"):
-                self.coherent_airports.pop(icao_u, None)
-            return True
+            self._msfs_live_bgl_queried_session.add(icao_u)
+            self._msfs_live_bgl_retry_after.pop(icao_u, None)
+            self._msfs_live_bgl_retry_counts.pop(icao_u, None)
+            ok_hyd = self._hydrate_msfs_live_bgl_entries(icao_u, raw_parkings)
+            if ok_hyd:
+                self._save_msfs_live_bgl_disk_cache()
+                sample_nums = sorted({str(x[1]) for x in raw_parkings}, key=lambda s: (len(s), s))[:12]
+                _sc_log(f"Hydrated {len(raw_parkings)} live MSFS TAXI_PARKING stands for {icao_u} (sample numbers: {sample_nums})")
+            return ok_hyd
         except Exception as e:
-            print(f"[SimConnect Facility] Warning fetching parkings for {icao_u}: {e}")
-            return False
+            _sc_log(f"Exception fetching parkings for {icao_u}: {e}")
+            self._msfs_live_bgl_retry_after[icao_u] = time.time() + 20.0
+            return icao_u in self._msfs_live_bgl_icaos
+
+    def _refresh_active_airport_from_live_msfs_bgl(self, icao):
+        """
+        Background worker invoked when MSFS SimConnect is in an active flight:
+        fetches live MSFS 2024 TAXI_PARKING records for `icao`, upgrades cached BGL records,
+        rebuilds coherent stands + chart stands (including all APRON 5 / RAMP_GA* stands),
+        remaps any stale default_db stand number on the active flight by GPS (<= 25m), and
+        auto-upgrades any GateFinder-generated profile built from stale default_db data.
+        """
+        icao_u = str(icao or "").strip().upper()
+        if not icao_u:
+            return
+        try:
+            updated = self._ensure_msfs_live_bgl_stands(icao_u)
+            if not updated:
+                return
+            # Upgrade any GateFinder-generated INI built from older default_db stands,
+            # or auto-generate for standard default airports now hydrated with live MSFS 2024 stands
+            try:
+                gf_ini = os.path.join(self.gsx_generator.get_gsx_dir(), f"gatefinder_{icao_u}.ini")
+                if os.path.isfile(gf_ini) and self.gsx_generator.is_legacy_gatefinder_ini(gf_ini):
+                    self.gsx_generator.upgrade_legacy_gatefinder_profile_if_needed(icao_u, gf_ini)
+                    self.reload_gsx_profiles(icao_u)
+                elif hasattr(self.gsx_generator, "maybe_auto_generate_for_airport"):
+                    self.gsx_generator.maybe_auto_generate_for_airport(icao_u, allow_osm_fetch=False, force_check=True)
+            except Exception:
+                pass
+
+            # Rebuild coherent airport data so 100% of live MSFS stands + OSM/GSX aliases are fused
+            try:
+                self.coherent_airports.pop(icao_u, None)
+                self.build_coherent_airport_data(icao_u, airport_name=self.airport_names.get(icao_u, ""))
+            except Exception:
+                pass
+
+            cfd = getattr(self, "current_flight_data", None)
+            if isinstance(cfd, dict):
+                changed_ui = False
+                live_recs, _ = self._get_bgl_parking_index(icao_u)
+                for ph_k in ("departure", "arrival"):
+                    apt_d = cfd.get(ph_k)
+                    if not isinstance(apt_d, dict) or str(apt_d.get("icao") or "").strip().upper() != icao_u:
+                        continue
+                    prev_disp = apt_d.get("gate_display")
+                    # Remap stale default_db stand number by GPS (<= 25m) to the authoritative live MSFS stand
+                    alat, alon = apt_d.get("lat"), apt_d.get("lon")
+                    if alat is not None and alon is not None and live_recs:
+                        best_lr = None
+                        best_ld = 25.0
+                        for lr in live_recs:
+                            d_lr = haversine(float(alat), float(alon), lr["lat"], lr["lon"])
+                            if d_lr <= best_ld:
+                                best_ld = d_lr
+                                best_lr = lr
+                        if best_lr and best_lr.get("msfs_stand"):
+                            apt_d["msfs_stand"] = best_lr["msfs_stand"]
+                            apt_d["raw_name"] = best_lr.get("raw_name") or best_lr["msfs_stand"]
+                    self._apply_stand_display_fields(apt_d)
+                    if apt_d.get("chart_data"):
+                        self.enrich_chart_stands_with_airlines(
+                            icao_u,
+                            apt_d["chart_data"],
+                            assigned_gate=apt_d.get("gate"),
+                            assigned_airline=apt_d.get("airline_code") or cfd.get("airline_code"),
+                        )
+                        apt_d["chart_data"].pop("_render_cache", None)
+                        apt_d["chart_data"]["_stand_rev"] = int(apt_d["chart_data"].get("_stand_rev") or 0) + 1
+                        changed_ui = True
+                    if apt_d.get("gate_display") != prev_disp:
+                        changed_ui = True
+                if changed_ui:
+                    self._gui_sync_needed = True
+        finally:
+            self._msfs_live_bgl_inflight.discard(icao_u)
 
     def _fetch_msfs_bgl_airport_geometry(self, icao):
         """
@@ -4885,6 +5854,8 @@ class GateFinderBackend:
 
         apt_lat, apt_lon = None, None
         runways_out = []
+        taxiways_out = []
+        holding_points_out = []
         dll_path = self._get_resource_file("SimConnect_MSFS.dll")
         if not dll_path or not os.path.isfile(dll_path):
             for cand_dll in (
@@ -4908,6 +5879,32 @@ class GateFinderBackend:
                 h_sc = wintypes.HANDLE()
                 if sc.SimConnect_Open(ctypes.byref(h_sc), b"GateFinder_RwyFacility", None, 0, None, 0) == 0:
                     try:
+                        class _SC_RECV(ctypes.Structure):
+                            _fields_ = [
+                                ("dwSize", wintypes.DWORD),
+                                ("dwVersion", wintypes.DWORD),
+                                ("dwID", wintypes.DWORD),
+                            ]
+
+                        def _drain_facility_req(def_id, req_id, timeout_s=0.45):
+                            items = []
+                            if sc.SimConnect_RequestFacilityData(h_sc, def_id, req_id, icao_u.encode("ascii", errors="ignore"), b"") != 0:
+                                return items
+                            p_data = ctypes.POINTER(_SC_RECV)()
+                            cb_data = wintypes.DWORD()
+                            t0 = time.time()
+                            while time.time() - t0 < timeout_s:
+                                if sc.SimConnect_GetNextDispatch(h_sc, ctypes.byref(p_data), ctypes.byref(cb_data)) == 0:
+                                    dw_id = int(p_data.contents.dwID)
+                                    if dw_id == 28:
+                                        raw = ctypes.string_at(p_data, int(p_data.contents.dwSize))
+                                        items.append(raw[40:])
+                                    elif dw_id == 29:
+                                        break
+                                else:
+                                    time.sleep(0.004)
+                            return items
+
                         def_id = 5002
                         rwy_fields = (
                             b"OPEN AIRPORT",
@@ -4928,49 +5925,76 @@ class GateFinderBackend:
                         )
                         for fld in rwy_fields:
                             sc.SimConnect_AddToFacilityDefinition(h_sc, def_id, fld)
-                        if sc.SimConnect_RequestFacilityData(h_sc, def_id, 9002, icao_u.encode("ascii", errors="ignore"), b"") == 0:
-                            class _SC_RECV(ctypes.Structure):
-                                _fields_ = [
-                                    ("dwSize", wintypes.DWORD),
-                                    ("dwVersion", wintypes.DWORD),
-                                    ("dwID", wintypes.DWORD),
-                                ]
+                        desig_map = {0: "", 1: "L", 2: "R", 3: "C", 4: "W", 5: "A", 6: "B"}
+                        for payload in _drain_facility_req(def_id, 9002, 0.55):
+                            if len(payload) == 16:
+                                apt_lat, apt_lon = struct.unpack("<dd", payload)
+                            elif len(payload) == 44:
+                                rlat, rlon, rhdg, rlen, rwid, pnum, pdes, snum, sdes = struct.unpack("<ddfffiiii", payload)
+                                if rlen >= 250.0 and -90.0 <= rlat <= 90.0 and -180.0 <= rlon <= 180.0:
+                                    half_m = float(rlen) * 0.5
+                                    rad_h = math.radians(float(rhdg))
+                                    cos_lat = max(0.1, math.cos(math.radians(rlat)))
+                                    dlat = (half_m * math.cos(rad_h)) / 111320.0
+                                    dlon = (half_m * math.sin(rad_h)) / (111320.0 * cos_lat)
+                                    p1 = [round(rlat - dlat, 6), round(rlon - dlon, 6)]
+                                    p2 = [round(rlat + dlat, 6), round(rlon + dlon, 6)]
+                                    id1 = f"{int(pnum):02d}{desig_map.get(int(pdes), '')}" if 1 <= int(pnum) <= 36 else ""
+                                    id2 = f"{int(snum):02d}{desig_map.get(int(sdes), '')}" if 1 <= int(snum) <= 36 else ""
+                                    ref_s = f"{id1}/{id2}".strip("/")
+                                    r_item = {
+                                        "ref": ref_s,
+                                        "width": round(max(18.0, float(rwid)), 1),
+                                        "length_m": round(float(rlen), 1),
+                                        "points": [p1, p2],
+                                    }
+                                    if hasattr(self, "taxi_router") and self.taxi_router:
+                                        r_item["ends"] = self.taxi_router._compute_runway_ends(ref_s, [p1, p2])
+                                    runways_out.append(r_item)
 
-                            p_data = ctypes.POINTER(_SC_RECV)()
-                            cb_data = wintypes.DWORD()
-                            desig_map = {0: "", 1: "L", 2: "R", 3: "C", 4: "W", 5: "A", 6: "B"}
-                            t0 = time.time()
-                            while time.time() - t0 < 0.55:
-                                if sc.SimConnect_GetNextDispatch(h_sc, ctypes.byref(p_data), ctypes.byref(cb_data)) == 0:
-                                    dw_id = int(p_data.contents.dwID)
-                                    if dw_id == 28:
-                                        raw = ctypes.string_at(p_data, int(p_data.contents.dwSize))
-                                        payload = raw[40:]
-                                        if len(payload) == 16:
-                                            apt_lat, apt_lon = struct.unpack("<dd", payload)
-                                        elif len(payload) == 44:
-                                            rlat, rlon, rhdg, rlen, rwid, pnum, pdes, snum, sdes = struct.unpack("<ddfffiiii", payload)
-                                            if rlen >= 250.0 and -90.0 <= rlat <= 90.0 and -180.0 <= rlon <= 180.0:
-                                                half_m = float(rlen) * 0.5
-                                                rad_h = math.radians(float(rhdg))
-                                                cos_lat = max(0.1, math.cos(math.radians(rlat)))
-                                                dlat = (half_m * math.cos(rad_h)) / 111320.0
-                                                dlon = (half_m * math.sin(rad_h)) / (111320.0 * cos_lat)
-                                                p1 = [round(rlat - dlat, 6), round(rlon - dlon, 6)]
-                                                p2 = [round(rlat + dlat, 6), round(rlon + dlon, 6)]
-                                                id1 = f"{int(pnum):02d}{desig_map.get(int(pdes), '')}" if 1 <= int(pnum) <= 36 else ""
-                                                id2 = f"{int(snum):02d}{desig_map.get(int(sdes), '')}" if 1 <= int(snum) <= 36 else ""
-                                                ref_s = f"{id1}/{id2}".strip("/")
-                                                runways_out.append({
-                                                    "ref": ref_s,
-                                                    "width": round(max(18.0, float(rwid)), 1),
-                                                    "length_m": round(float(rlen), 1),
-                                                    "points": [p1, p2],
-                                                })
-                                    elif dw_id == 29:
-                                        break
-                                else:
-                                    time.sleep(0.005)
+                        # Also fetch live TAXI_POINT / TAXI_NAME / TAXI_PATH when no local unencrypted BGL exists on disk
+                        has_local_bgl = bool(
+                            hasattr(self, "taxi_router")
+                            and self.taxi_router
+                            and self.taxi_router._get_best_bgl_entry(icao_u, community_only=False)
+                        )
+                        if apt_lat is not None and apt_lon is not None and not has_local_bgl:
+                            for fld in (b"OPEN AIRPORT", b"OPEN TAXI_POINT", b"TYPE", b"ORIENTATION", b"BIAS_X", b"BIAS_Z", b"CLOSE TAXI_POINT", b"CLOSE AIRPORT"):
+                                sc.SimConnect_AddToFacilityDefinition(h_sc, 5003, fld)
+                            for fld in (b"OPEN AIRPORT", b"OPEN TAXI_NAME", b"NAME", b"CLOSE TAXI_NAME", b"CLOSE AIRPORT"):
+                                sc.SimConnect_AddToFacilityDefinition(h_sc, 5004, fld)
+                            for fld in (b"OPEN AIRPORT", b"OPEN TAXI_PATH", b"TYPE", b"WIDTH", b"START", b"END", b"NAME_INDEX", b"CLOSE TAXI_PATH", b"CLOSE AIRPORT"):
+                                sc.SimConnect_AddToFacilityDefinition(h_sc, 5005, fld)
+
+                            cos_apt = max(0.1, math.cos(math.radians(apt_lat)))
+                            t_pts = []
+                            for pl in _drain_facility_req(5003, 9003, 0.45):
+                                if len(pl) == 16:
+                                    pt_type, _, bx, bz = struct.unpack("<iiff", pl)
+                                    t_la = round(apt_lat + (bz / 111111.0), 6)
+                                    t_lo = round(apt_lon + (bx / (111111.0 * cos_apt)), 6)
+                                    t_pts.append((t_la, t_lo, pt_type))
+                            t_names = []
+                            for pl in _drain_facility_req(5004, 9004, 0.35):
+                                if len(pl) >= 8:
+                                    nm_s = pl.split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip().upper()
+                                    t_names.append(nm_s)
+                            if t_pts:
+                                for pl in _drain_facility_req(5005, 9005, 0.50):
+                                    if len(pl) == 20:
+                                        p_type, _, st_i, end_i, nm_i = struct.unpack("<ifiii", pl)
+                                        if p_type in (1, 4) and 0 <= st_i < len(t_pts) and 0 <= end_i < len(t_pts) and st_i != end_i:
+                                            ref_t = t_names[nm_i] if 0 <= nm_i < len(t_names) else ""
+                                            if ref_t in ("NONE", "NULL"):
+                                                ref_t = ""
+                                            taxiways_out.append({
+                                                "ref": ref_t,
+                                                "type": "taxiway" if (p_type == 1 or ref_t) else "taxilane",
+                                                "points": [[t_pts[st_i][0], t_pts[st_i][1]], [t_pts[end_i][0], t_pts[end_i][1]]],
+                                            })
+                                for t_la, t_lo, pt_type in t_pts:
+                                    if pt_type in (2, 4, 5, 6):
+                                        holding_points_out.append({"ref": "", "lat": t_la, "lon": t_lo})
                     finally:
                         try:
                             sc.SimConnect_Close(h_sc)
@@ -4979,18 +6003,44 @@ class GateFinderBackend:
             except Exception as e:
                 print(f"[SimConnect Facility] Warning fetching BGL runways for {icao_u}: {e}")
 
+        if not runways_out and getattr(self, "builtin_runways", None):
+            for r_ent in (self.builtin_runways.get(icao_u) or ()):
+                if isinstance(r_ent, (list, tuple)) and len(r_ent) >= 7:
+                    r_ref, r_len, r_wid, la1, lo1, la2, lo2 = r_ent[:7]
+                    p1 = [round(float(la1), 6), round(float(lo1), 6)]
+                    p2 = [round(float(la2), 6), round(float(lo2), 6)]
+                    r_item = {
+                        "ref": str(r_ref),
+                        "width": round(float(r_wid or 30.0), 1),
+                        "length_m": round(float(r_len), 1),
+                        "points": [p1, p2],
+                    }
+                    if hasattr(self, "taxi_router") and self.taxi_router:
+                        r_item["ends"] = self.taxi_router._compute_runway_ends(str(r_ref), [p1, p2])
+                    runways_out.append(r_item)
+
+        if apt_lat is None and runways_out:
+            apt_lat = 0.5 * (runways_out[0]["points"][0][0] + runways_out[0]["points"][1][0])
+            apt_lon = 0.5 * (runways_out[0]["points"][0][1] + runways_out[0]["points"][1][1])
         if apt_lat is None and stands_out:
             apt_lat = sum(float(s["lat"]) for s in stands_out) / len(stands_out)
             apt_lon = sum(float(s["lon"]) for s in stands_out) / len(stands_out)
 
-        if not runways_out and not stands_out:
+        if not runways_out and not stands_out and not taxiways_out:
             return None
-        return {
+        res_fb = {
+            "icao": icao_u,
             "center_lat": apt_lat,
             "center_lon": apt_lon,
             "runways": runways_out,
             "stands": stands_out,
         }
+        if taxiways_out:
+            res_fb["taxiways"] = taxiways_out
+            res_fb["holding_points"] = holding_points_out
+            res_fb["osm_stands"] = [dict(s) for s in stands_out]
+            res_fb["available_runways"] = [eid for r in runways_out for eid in (r.get("ends") or {}).keys()]
+        return res_fb
 
     # Known multi-airport bundles & city-named 3rd-party packages
     SCENERY_BUNDLE_ICAOS = {
@@ -5066,6 +6116,7 @@ class GateFinderBackend:
         """
         installed_bgls = set()
         installed_packages = set()
+        handcrafted_asobo_icaos = set()
         comm_2020_set = self.config.settings.get("msfs_community_path", "")
         comm_2024_set = self.config.settings.get("msfs_community2024_path", "")
 
@@ -5117,6 +6168,9 @@ class GateFinderBackend:
             if nl.endswith(".disabled") or nl in ("gatefinder-ingame-panel", "wildbill75-gatefinder"):
                 return
             if is_official_dir and nl.startswith(asobo_prefixes):
+                m_hc = re.match(r"^(?:fs20-|fs24-)?(?:asobo|microsoft|fs-base)-airport-([a-z0-9]{3,4})(?:-|$)", nl)
+                if m_hc:
+                    handcrafted_asobo_icaos.add(m_hc.group(1).upper())
                 return
             installed_packages.add(nl)
             layout_path = os.path.join(pkg_path, "layout.json")
@@ -5151,6 +6205,12 @@ class GateFinderBackend:
 
         self.installed_packages = installed_packages
         self.installed_bgls = installed_bgls
+        self.handcrafted_asobo_icaos = handcrafted_asobo_icaos
+        if hasattr(self, "taxi_router") and self.taxi_router is not None:
+            new_roots = sorted(target_dirs)
+            if new_roots and getattr(self.taxi_router, "msfs_package_roots", None) != new_roots:
+                self.taxi_router.msfs_package_roots = new_roots
+                self.taxi_router._bgl_index_loaded = False
         return installed_packages, installed_bgls
 
     def _has_third_party_scenery_for_airport(self, icao, afcad_path="", airport_name="", filename=""):
@@ -5381,16 +6441,40 @@ class GateFinderBackend:
                     t_exp = t_clean.replace("#§", "#").replace("#\ufffd", "#").replace("#", key_tok).replace("§", current_letter).replace("\ufffd", current_letter).strip()
                     s_exp = s_part.replace("#§", "#").replace("#\ufffd", "#").replace("#", key_tok).replace("§", current_letter).replace("\ufffd", current_letter).strip()
                     s_exp = re.sub(r'^(?:Gate|Stand|Stands|Parking|Dock|Ramp|VIP\s+Gate)\s+', '', s_exp, flags=re.IGNORECASE).strip()
+                    # Extract optional parenthetical or hyphenated gate alias (e.g. "105A (C25)", "C25 (Gate 105A)", "105A - C25")
+                    # Requires at least one digit so aircraft/manufacturer tags like "(Airbus)" or "(ATR)" are never treated as gate aliases.
+                    paren_alias = ""
+                    m_paren_alias = re.search(r'\(([^()]{1,20})\)', s_exp)
+                    if m_paren_alias:
+                        p_cand = re.sub(r'^(?:Gate|Stand|Stands|Parking|Dock|Ramp)\s+', '', m_paren_alias.group(1).strip(), flags=re.IGNORECASE).strip().upper()
+                        if p_cand and len(p_cand) <= 8 and any(ch.isdigit() for ch in p_cand) and re.match(r'^[A-Z0-9]+(?:\s+[A-Z0-9]+)?$', p_cand) and p_cand not in ac_types:
+                            paren_alias = re.sub(r'^([A-Z]+)\s+(\d+[A-Z]*)$', r'\1\2', p_cand)
+                    if not paren_alias:
+                        m_hyph = re.search(r'\s+-\s+(?:(?:Gate|Stand|Parking)\s+)?([A-Z]{0,2}\s*\d{1,3}[A-Z]?)\b', s_exp, flags=re.IGNORECASE)
+                        if m_hyph:
+                            h_cand = re.sub(r'^([A-Z]+)\s+(\d+[A-Z]*)$', r'\1\2', m_hyph.group(1).strip().upper())
+                            if h_cand and len(h_cand) <= 8 and any(ch.isdigit() for ch in h_cand) and h_cand not in ac_types:
+                                paren_alias = h_cand
                     # Extract aircraft type hints from parenthetical or hyphenated annotations (e.g. "A7 (A320/B738))", "33 - B748 SUITABLE")
                     for m_ac in re.findall(r'\b([AB]\d{3}[A-Z]?|ATR\d*|E\d{3}|CRJ\d*|MD\d{2}|DH8[A-D]?)\b', s_exp.upper()):
                         if m_ac not in ac_types:
                             ac_types.append(m_ac)
+                    if paren_alias in ac_types:
+                        paren_alias = ""
                     s_exp = re.sub(r'\s*[\(\[].*$', '', s_exp)
                     s_exp = re.sub(r'\)+$', '', s_exp)
                     s_exp = re.sub(r'\s+-\s+.*$', '', s_exp)
                     s_exp = re.sub(r'\s+MARS\s+.*$', '', s_exp, flags=re.IGNORECASE).strip()
+                    s_final = s_exp.upper() if s_exp else key_tok.upper()
+                    term_gate_alias = ""
+                    if t_exp:
+                        t_cand = re.sub(r'^(?:Gate|Stand|Stands|Parking|Dock|Ramp)\s+', '', t_exp.strip(), flags=re.IGNORECASE).strip().upper()
+                        if t_cand and len(t_cand) <= 8 and re.match(r'^(?:[A-Z]{1,2}\s*\d{1,3}[A-Z]?|\d{1,3}[A-Z])$', t_cand):
+                            t_cand = re.sub(r'^([A-Z]+)\s+(\d+[A-Z]*)$', r'\1\2', t_cand)
+                            if t_cand != s_final:
+                                term_gate_alias = t_cand
                     sec_key = f"{current_group} {key_tok.lower()}".strip()
-                    exact_map[sec_key] = (s_exp.upper() if s_exp else key_tok.upper(), t_exp, is_dis, ac_types)
+                    exact_map[sec_key] = (s_final, t_exp, is_dis, ac_types, paren_alias or term_gate_alias)
 
         except Exception as e:
             print(f"[GSX Py Sandbox] Warning parsing {os.path.basename(py_path)}: {e}")
@@ -5413,12 +6497,221 @@ class GateFinderBackend:
                 pass
         return ""
 
+    def _get_bgl_parking_index(self, icao):
+        """
+        Returns `(records, source_str)` for the active airport's immutable MSFS BGL `TAXI_PARKING` stands:
+          1. Live MSFS 2020/2024 SimConnect `TAXI_PARKING` (active in-memory BGL: streamed MSFS 2024, World Hub, Marketplace)
+          2. Installed Community/Official MSFS `.bgl` parsed via `taxi_router.parse_msfs_bgl_airport(bgl_path, icao)`
+          3. Built-in MSFS default `default_airports_db.bin` (`self.builtin_data`)
+        Cached per ICAO in `self._bgl_parking_index_cache`.
+        """
+        icao_u = str(icao or "").strip().upper()
+        if not icao_u:
+            return [], "none"
+        cache = getattr(self, "_bgl_parking_index_cache", None)
+        if cache is None:
+            cache = {}
+            self._bgl_parking_index_cache = cache
+        if icao_u in cache:
+            return cache[icao_u]
+
+        records = []
+        source_str = "none"
+        seen = set()
+
+        def _append_rec(raw_nm, lat_v, lon_v, has_jw=False, ptype=0, name_idx=None, number=None, suffix="", radius=18.0, heading=None):
+            if lat_v is None or lon_v is None:
+                return
+            c_tok = self._clean_stand_display_tok(raw_nm)
+            if not c_tok or c_tok in ("NONE", "ANY", "N/A"):
+                return
+            key = (c_tok, round(float(lat_v), 5), round(float(lon_v), 5))
+            if key in seen:
+                return
+            seen.add(key)
+            rec_obj = {
+                "msfs_stand": c_tok,
+                "raw_name": str(raw_nm or c_tok).strip().upper(),
+                "tok": clean_gate_token(c_tok),
+                "lat": float(lat_v),
+                "lon": float(lon_v),
+                "has_jetway": bool(has_jw),
+                "ptype": int(ptype or 0),
+                "name_idx": name_idx,
+                "number": number,
+                "suffix": str(suffix or ""),
+                "radius": float(radius or 18.0),
+            }
+            if heading is not None:
+                try:
+                    rec_obj["heading"] = round(float(heading) % 360.0, 1)
+                except Exception:
+                    pass
+            records.append(rec_obj)
+
+        # Priority 1: Live MSFS SimConnect TAXI_PARKING (exact MSFS 2024 World Map numbers, e.g. EVRA PARKING 479)
+        sc_mgr = getattr(self, "simconnect_manager", None)
+        if sc_mgr and getattr(sc_mgr, "connected", False) and icao_u not in getattr(self, "_msfs_live_bgl_queried_session", set()):
+            self._ensure_msfs_live_bgl_stands(icao_u)
+        live_db = (getattr(self, "_msfs_live_bgl_data", None) or {}).get(icao_u)
+        if isinstance(live_db, dict):
+            for al_list in live_db.values():
+                for bg in al_list:
+                    _append_rec(
+                        bg.get("name"),
+                        bg.get("lat"),
+                        bg.get("lon"),
+                        has_jw=bool(bg.get("has_jetway")),
+                        ptype=bg.get("ptype", 0),
+                        name_idx=bg.get("name_idx"),
+                        number=bg.get("number"),
+                        suffix=bg.get("suffix", ""),
+                        radius=bg.get("radius", 18.0),
+                        heading=bg.get("heading"),
+                    )
+            if records:
+                source_str = "live_simconnect"
+
+        # Priority 2: Active installed MSFS BGL layers (Official base -> World Updates -> Community -> Community2024)
+        if not records:
+            tr = getattr(self, "taxi_router", None)
+            if tr is not None:
+                try:
+                    layered_st = (
+                        tr.collect_all_bgl_parkings_for_icao(icao_u, community_only=False)
+                        if hasattr(tr, "collect_all_bgl_parkings_for_icao")
+                        else []
+                    )
+                    if not layered_st and hasattr(tr, "_get_best_bgl_entry") and hasattr(tr, "parse_msfs_bgl_airport"):
+                        bgl_ent = tr._get_best_bgl_entry(icao_u, community_only=False)
+                        if bgl_ent and bgl_ent.get("path") and os.path.isfile(bgl_ent["path"]):
+                            bgl_geom = tr.parse_msfs_bgl_airport(bgl_ent["path"], icao_u)
+                            if isinstance(bgl_geom, dict) and bgl_geom.get("stands"):
+                                layered_st = list(bgl_geom["stands"])
+                    for st in layered_st:
+                        if st.get("is_vehicle") or st.get("is_fuel_box"):
+                            continue
+                        _append_rec(
+                            st.get("msfs_stand") or st.get("ref") or st.get("name"),
+                            st.get("lat"),
+                            st.get("lon"),
+                            has_jw=bool(st.get("has_jetway")),
+                            ptype=st.get("ptype", 0),
+                            name_idx=st.get("name_idx"),
+                            number=st.get("number"),
+                            suffix=st.get("suffix", ""),
+                            radius=st.get("radius", float(st.get("wingspan", 36.0) or 36.0) / 2.0),
+                            heading=st.get("heading"),
+                        )
+                    if records:
+                        source_str = "installed_bgl"
+                except Exception:
+                    pass
+
+        # Priority 3: Built-in default_airports_db.bin (self.builtin_data)
+        if not records:
+            bgl_db = (getattr(self, "builtin_data", None) or {}).get(icao_u) or {}
+            for al_list in bgl_db.values():
+                for bg in al_list:
+                    _append_rec(
+                        bg.get("name"),
+                        bg.get("lat"),
+                        bg.get("lon"),
+                        has_jw=bool(bg.get("has_jetway")),
+                        ptype=bg.get("ptype", 0),
+                        name_idx=bg.get("name_idx"),
+                        number=bg.get("number"),
+                        suffix=bg.get("suffix", ""),
+                        radius=bg.get("radius", 18.0),
+                        heading=bg.get("heading"),
+                    )
+            if records:
+                source_str = "default_db"
+
+        cache[icao_u] = (records, source_str)
+        return records, source_str
+
+    def _resolve_bgl_parking_stand(self, icao, section_raw_name="", lat=None, lon=None, max_dist_m=25.0, is_third_party_gsx_ini=False):
+        """
+        Resolves any GSX `.ini`/`.py` entry or stand lookup back to its underlying MSFS BGL
+        `TAXI_PARKING` record using section name + GPS proximity (`<= 25m`), while protecting
+        encrypted Marketplace payware profiles from being overwritten by Asobo default ghost stands.
+        """
+        icao_u = str(icao or "").strip().upper()
+        records, bgl_src = self._get_bgl_parking_index(icao_u)
+        if not records:
+            return None
+
+        sec_clean = self._clean_stand_display_tok(section_raw_name)
+        sec_tok = clean_gate_token(sec_clean)
+
+        # 1. Exact section-name match in active BGL (validated within 60m if coordinates exist)
+        if sec_tok:
+            name_matches = [r for r in records if r["tok"] == sec_tok]
+            if name_matches:
+                if lat is not None and lon is not None:
+                    best_nm = None
+                    best_nd = 60.0
+                    for r in name_matches:
+                        d_m = haversine(float(lat), float(lon), r["lat"], r["lon"])
+                        if d_m <= best_nd:
+                            best_nd = d_m
+                            best_nm = r
+                    if best_nm is not None:
+                        return best_nm
+                else:
+                    return name_matches[0]
+
+        # 2. GPS proximity match (<= 25m) against active BGL TAXI_PARKING
+        if lat is not None and lon is not None:
+            # Guard encrypted payware GSX .ini sections (e.g. LIRF payware 405 vs Asobo default 422)
+            # when no decrypted installed BGL was loaded for that third-party scenery.
+            if (
+                is_third_party_gsx_ini
+                and bgl_src == "default_db"
+                and sec_clean
+                and sec_clean not in ("NONE", "ANY", "N/A")
+                and self._has_third_party_scenery_for_airport(icao_u)
+            ):
+                return None
+
+            best_rec = None
+            best_d = float(max_dist_m)
+            for r in records:
+                d_m = haversine(float(lat), float(lon), r["lat"], r["lon"])
+                if d_m <= best_d:
+                    best_d = d_m
+                    best_rec = r
+            if best_rec is not None:
+                return best_rec
+
+        return None
+
     def _parse_gsx_ini_file(self, icao, filepath):
         """
         Parses a single GSX .ini file + its companion .py script (if present) into a dict
         mapping airline -> list[gate_info].
-        Supports all BGL parking section prefixes (parking, gate, stand, ramp, dock, none, n..nw parking).
+        Supports all BGL parking section prefixes (parking, gate, stand, ramp, dock, none, n..nw parking)
+        and resolves every GSX entry back to its underlying MSFS BGL TAXI_PARKING identifier.
         """
+        icao_u = str(icao or "").strip().upper()
+        is_gf_file = is_gatefinder_profile_filename(os.path.basename(filepath))
+        if (
+            is_gf_file
+            and icao_u
+            and icao_u not in getattr(self, "_upgrading_gf_icaos", set())
+            and hasattr(self, "gsx_generator")
+            and self.gsx_generator
+            and hasattr(self.gsx_generator, "upgrade_legacy_gatefinder_profile_if_needed")
+        ):
+            self._upgrading_gf_icaos.add(icao_u)
+            try:
+                self.gsx_generator.upgrade_legacy_gatefinder_profile_if_needed(icao_u, filepath)
+            except Exception:
+                pass
+            finally:
+                self._upgrading_gf_icaos.discard(icao_u)
+
         parser = configparser.ConfigParser(interpolation=None)
         try:
             try:
@@ -5477,12 +6770,14 @@ class GateFinderBackend:
             is_disabled_stand = False
             has_py_custom = False
             py_ac_types = []
+            py_gate_alias = ""
             sec_norm_key = re.sub(r'[\s_]+', ' ', sec_lower)
 
             if sec_norm_key in exact_py_map:
                 py_entry = exact_py_map[sec_norm_key]
                 name, py_term, is_disabled_stand = py_entry[:3]
                 py_ac_types = py_entry[3] if len(py_entry) > 3 else []
+                py_gate_alias = py_entry[4] if len(py_entry) > 4 else ""
                 has_py_custom = True
             else:
                 # Check group-level None default template in .py companion
@@ -5493,12 +6788,23 @@ class GateFinderBackend:
                         py_term = t_tpl.replace("#§", "#").replace("#\ufffd", "#").replace("#", key_tok).replace("§", grp_let).replace("\ufffd", grp_let).strip()
                         s_exp = s_tpl.replace("#§", "#").replace("#\ufffd", "#").replace("#", key_tok).replace("§", grp_let).replace("\ufffd", grp_let).strip()
                         s_exp = re.sub(r'^(?:Gate|Stand|Stands|Parking|Dock|Ramp|VIP\s+Gate)\s+', '', s_exp, flags=re.IGNORECASE).strip()
+                        m_gp = re.search(r'\(([^()]{1,20})\)', s_exp)
+                        if m_gp:
+                            p_c = re.sub(r'^(?:Gate|Stand|Stands|Parking|Dock|Ramp)\s+', '', m_gp.group(1).strip(), flags=re.IGNORECASE).strip().upper()
+                            if p_c and len(p_c) <= 8 and any(ch.isdigit() for ch in p_c) and re.match(r'^[A-Z0-9]+(?:\s+[A-Z0-9]+)?$', p_c):
+                                py_gate_alias = re.sub(r'^([A-Z]+)\s+(\d+[A-Z]*)$', r'\1\2', p_c)
                         s_exp = re.sub(r'\s*\(.*$', '', s_exp).strip()
                         s_exp = re.sub(r'\s+-\s+.*$', '', s_exp).strip()
                         s_exp = re.sub(r'\s+MARS\b.*$', '', s_exp, flags=re.IGNORECASE).strip()
                         if s_exp:
                             name = s_exp.upper()
                             has_py_custom = True
+                        if not py_gate_alias and py_term:
+                            t_c = re.sub(r'^(?:Gate|Stand|Stands|Parking|Dock|Ramp)\s+', '', py_term.strip(), flags=re.IGNORECASE).strip().upper()
+                            if t_c and len(t_c) <= 8 and re.match(r'^(?:[A-Z]{1,2}\s*\d{1,3}[A-Z]?|\d{1,3}[A-Z])$', t_c):
+                                t_c = re.sub(r'^([A-Z]+)\s+(\d+[A-Z]*)$', r'\1\2', t_c)
+                                if t_c != name:
+                                    py_gate_alias = t_c
                         break
 
             if is_disabled_stand:
@@ -5525,7 +6831,12 @@ class GateFinderBackend:
             if wingspan <= 5.0:
                 continue
 
-            term_explicit = parser[section].get('name', '').strip() or py_term
+            term_explicit = (
+                parser[section].get('name', '').strip()
+                or parser[section].get('group', '').strip()
+                or py_term
+            )
+            ini_customname = parser[section].get('customname', '').strip()
 
             g_type = "GATE"
             is_cargo = False
@@ -5568,9 +6879,27 @@ class GateFinderBackend:
                     g_type = "STAND"
 
             term_l = term_explicit.lower()
-            if "cargo" in sec_lower or ("cargo" in term_l and "pax" not in term_l and "passenger" not in term_l and "remote" not in term_l):
+            has_pure_cargo_airlines = bool(
+                airlines
+                and {normalize_airline_icao(c) for c in airlines if c}.issubset(CARGO_AIRLINE_OPERATORS)
+            )
+            if (
+                is_cargo_ramp_gate(name, term_explicit, g_type, is_cargo=is_cargo, airlines=airlines)
+                or _CARGO_STAND_KW_RE.search(sec_lower)
+            ) and not (
+                not has_pure_cargo_airlines
+                and not is_cargo
+                and not _CARGO_STAND_KW_RE.search(sec_lower)
+                and any(k in term_l for k in ("pax", "passenger", "remote"))
+            ):
                 is_cargo = True
-            elif is_cargo and term_l and any(k in term_l for k in ("terminal", "pier", "concourse", "satellite")) and "cargo" not in term_l and "fret" not in term_l:
+            elif (
+                is_cargo
+                and not has_pure_cargo_airlines
+                and term_l
+                and any(k in term_l for k in ("terminal", "pier", "concourse", "satellite"))
+                and not _CARGO_STAND_KW_RE.search(term_l)
+            ):
                 is_cargo = False
             if "mil" in sec_lower or "military" in sec_lower or "military" in term_l:
                 is_military = True
@@ -5616,9 +6945,66 @@ class GateFinderBackend:
 
             no_pushback = (parser[section].get('pushback', '').strip() == '0')
 
+            # Universal BGL-first resolution: map GSX entry back to underlying MSFS BGL TAXI_PARKING
+            bgl_rec = self._resolve_bgl_parking_stand(
+                icao_u,
+                section_raw_name=raw_name,
+                lat=lat,
+                lon=lon,
+                max_dist_m=25.0,
+                is_third_party_gsx_ini=(not is_gf_file),
+            )
+            msfs_stand = (
+                bgl_rec["msfs_stand"]
+                if bgl_rec
+                else self._clean_stand_display_tok(raw_name)
+            )
+            if msfs_stand in ("NONE", "ANY", "N/A"):
+                msfs_stand = ""
+
+            # Extract distinct GSX alias from .ini `customname` or .py `CustomizedName`
+            gsx_alias = ""
+            if ini_customname:
+                gsx_alias = _extract_alias_from_gsx_customname(
+                    ini_customname, msfs_stand=msfs_stand, has_jetway=bool(has_jetway)
+                )
+            if not gsx_alias and py_gate_alias:
+                pref_g_py = bool(
+                    has_jetway
+                    or re.match(r'^[A-Z]{1,2}\d+', str(py_gate_alias).strip().upper())
+                    or "gate" in sec_lower
+                )
+                gsx_alias = _format_gsx_alias_label(
+                    py_gate_alias, msfs_stand=msfs_stand, prefer_gate_prefix=pref_g_py
+                )
+            if not gsx_alias and has_py_custom and name:
+                pref_g_nm = bool(
+                    has_jetway
+                    or re.match(r'^[A-Z]{1,2}\d+', str(name).strip().upper())
+                    or "gate" in sec_lower
+                )
+                gsx_alias = _format_gsx_alias_label(
+                    name, msfs_stand=msfs_stand, prefer_gate_prefix=pref_g_nm
+                )
+            if not gsx_alias and msfs_stand and raw_name:
+                # If GSX .ini section header itself differed from BGL GPS match (e.g. [gate c 25] on BGL PARKING 218)
+                sec_tok_c = self._clean_stand_display_tok(raw_name)
+                if sec_tok_c and clean_gate_token(sec_tok_c) != clean_gate_token(msfs_stand):
+                    gsx_alias = _format_gsx_alias_label(
+                        raw_name, msfs_stand=msfs_stand, prefer_gate_prefix=bool(has_jetway or "gate" in sec_lower)
+                    )
+
+            primary_disp = msfs_stand or self._clean_stand_display_tok(name) or name
+            gate_display = f"{primary_disp} ({gsx_alias})" if (primary_disp and gsx_alias) else primary_disp
+
             gate_info = {
                 'name': name,
-                'raw_name': raw_name,
+                'raw_name': msfs_stand or raw_name,
+                'msfs_stand': msfs_stand or primary_disp,
+                'msfs_exact': True,
+                'gsx_alias': gsx_alias,
+                'gate_alias': gsx_alias,
+                'gate_display': gate_display,
                 'has_py_custom': has_py_custom,
                 'py_aircraft_types': py_ac_types,
                 'wingspan': wingspan,
@@ -5653,6 +7039,7 @@ class GateFinderBackend:
             self.data = _LazyGSXDataDict(self)
         self.coherent_airports = {}
         self.airport_names = {}
+        self._bgl_parking_index_cache = {}
         self._scan_installed_msfs_packages()
         ini_index = {}
         if gsx_path and os.path.exists(gsx_path):
@@ -5671,12 +7058,137 @@ class GateFinderBackend:
                 pass
         self.data.reset_index(ini_index)
 
+    def reload_gsx_profiles(self, icao=None):
+        """
+        Immediately reloads GSX profile metadata (.ini + .py) after generating or restoring
+        a profile so GateFinder, stand headers, airlines, and GSX arrival automation reflect
+        the updated labels right away.
+        """
+        icao_u = str(icao or "").strip().upper()
+        self.load_data()
+        if icao_u:
+            self._gsx_status_cache.pop(icao_u, None)
+        else:
+            self._gsx_status_cache.clear()
+
+        # Clear GSXArrivalAutomator's cached .py/.ini stand lookup
+        try:
+            gsx_auto = getattr(getattr(self, "interop_hub", None), "gsx_automator", None)
+            if gsx_auto is not None and isinstance(getattr(gsx_auto, "_custom_stand_cache", None), dict):
+                if icao_u:
+                    gsx_auto._custom_stand_cache.pop(icao_u, None)
+                else:
+                    gsx_auto._custom_stand_cache.clear()
+        except Exception:
+            pass
+
+        # Eagerly load the target ICAO so its stands/aliases are hot in self.data
+        if icao_u:
+            try:
+                _ = self.data.get(icao_u)
+            except Exception:
+                pass
+
+        # Refresh active flight_data departure/arrival stand metadata in place if matching ICAO
+        cfd = getattr(self, "current_flight_data", None)
+        if isinstance(cfd, dict):
+            updated_any = False
+            for phase_k in ("departure", "arrival"):
+                apt_d = cfd.get(phase_k)
+                if not isinstance(apt_d, dict):
+                    continue
+                apt_icao = str(apt_d.get("icao") or "").strip().upper()
+                if not apt_icao:
+                    continue
+                if icao_u and apt_icao != icao_u:
+                    continue
+                apt_d["gsx_profile_status"] = self.get_gsx_profile_status(apt_icao, force_refresh=True)
+                cur_gate = apt_d.get("gate")
+                if cur_gate:
+                    try:
+                        _, _, g_meta = self.resolve_stand_in_airport_db(
+                            apt_icao,
+                            cur_gate,
+                            fallback_lat=apt_d.get("lat"),
+                            fallback_lon=apt_d.get("lon"),
+                        )
+                        if isinstance(g_meta, dict):
+                            if g_meta.get("terminal"):
+                                apt_d["terminal"] = g_meta["terminal"]
+                            if g_meta.get("wingspan") and float(g_meta.get("wingspan", 0)) < 500.0:
+                                apt_d["wingspan"] = float(g_meta["wingspan"])
+                            if g_meta.get("has_jetway") is not None:
+                                apt_d["has_jetway"] = bool(g_meta["has_jetway"])
+                            self._apply_stand_display_fields(apt_d, g_meta=g_meta)
+                        else:
+                            self._apply_stand_display_fields(apt_d)
+                    except Exception:
+                        pass
+                updated_any = True
+            if updated_any:
+                self._gui_sync_needed = True
+
+    def get_gsx_profile_status(self, icao, force_refresh=False):
+        icao_u = str(icao or "").strip().upper()
+        if not icao_u:
+            return {
+                "icao": "",
+                "has_gatefinder_profile": False,
+                "gatefinder_files": [],
+                "has_custom_profile": False,
+                "custom_files": [],
+                "has_backup": False,
+                "backup_files": [],
+                "status_code": "none",
+                "status_label": "No GSX profile",
+            }
+        now_t = time.time()
+        cached = self._gsx_status_cache.get(icao_u)
+        if (not force_refresh) and cached and (now_t - cached[0]) < 2.0:
+            return dict(cached[1])
+        st = self.gsx_generator.get_status(icao_u)
+        self._gsx_status_cache[icao_u] = (now_t, dict(st))
+        return st
+
+    def generate_gsx_profile(self, icao, backup_existing=False, allow_osm_fetch=True, force_handcrafted=False):
+        icao_u = str(icao or "").strip().upper()
+        res = self.gsx_generator.generate_airport_profile(
+            icao_u,
+            backup_existing=bool(backup_existing),
+            allow_osm_fetch=bool(allow_osm_fetch),
+            reload_backend=True,
+            force_handcrafted=bool(force_handcrafted),
+        )
+        if icao_u:
+            self._gsx_status_cache.pop(icao_u, None)
+        return res
+
+    def restore_gsx_profile(self, icao):
+        icao_u = str(icao or "").strip().upper()
+        res = self.gsx_generator.restore_airport_profile(icao_u, reload_backend=True)
+        if icao_u:
+            self._gsx_status_cache.pop(icao_u, None)
+        return res
+
+    def clear_all_gatefinder_gsx_profiles(self):
+        return self.gsx_generator.clear_all_gatefinder_profiles(reload_backend=True)
+
+    def start_batch_generate_gsx_profiles(self, icaos=None):
+        return self.gsx_generator.start_batch_generation_async(icaos=icaos, reload_backend=True)
+
+    def get_batch_gsx_status(self):
+        return self.gsx_generator.get_batch_status()
+
+    def cancel_batch_gsx_generation(self):
+        return self.gsx_generator.cancel_batch_generation()
+
     def _load_airlines(self):
         return {
             "AFR": "Air France",
             "AFV": "Air France Virtuelle",
             "VAF": "Virtual Air France",
             "HOP": "Air France Hop",
+            "AFL": "Aeroflot",
             "DLH": "Lufthansa",
             "DLHV": "LH Virtual (Lufthansa)",
             "CLH": "Lufthansa CityLine",
@@ -5981,7 +7493,7 @@ class GateFinderBackend:
             chart
             and icao_u in getattr(self, "_msfs_live_bgl_icaos", set())
             and icao_u in self.builtin_data
-            and not chart.get("msfs_facility_stands")
+            and not (chart.get("osm_stands") or chart.get("stands"))
         ):
             msfs_st = []
             seen_msfs = set()
@@ -5992,12 +7504,13 @@ class GateFinderBackend:
                         seen_msfs.add(ref_m)
                         msfs_st.append({
                             "ref": ref_m,
+                            "msfs_stand": bg.get("msfs_stand") or ref_m,
                             "lat": round(float(bg["lat"]), 6),
                             "lon": round(float(bg["lon"]), 6),
                             "heading": bg.get("heading"),
-                            "terminal": bg.get("terminal") or "General Aviation Apron",
+                            "terminal": bg.get("terminal") or ("Main Terminal" if bg.get("has_jetway") else "General Aviation Apron"),
                             "has_jetway": bool(bg.get("has_jetway", False)),
-                            "is_ga": bool(bg.get("is_ga", True)),
+                            "is_ga": bool(bg.get("is_ga", False)),
                             "wingspan": float(bg.get("wingspan", 20.0)),
                         })
             if msfs_st:
@@ -6041,29 +7554,29 @@ class GateFinderBackend:
                 has_jetway = True
 
             min_neighbor_d = 9999.0
+            min_non_mars_d = 9999.0
             for other in osm_stands:
                 if other is not p and other.get("lat") is not None and other.get("lon") is not None:
                     nd = haversine(p_lat, p_lon, other["lat"], other["lon"])
                     if nd < min_neighbor_d:
                         min_neighbor_d = nd
+                    other_ref = other.get("ref") or ""
+                    if nd < min_non_mars_d and not (other_ref and are_mars_related_stands(ref, other_ref, nd, user_wingspan=36.0)):
+                        min_non_mars_d = nd
 
             is_ga = bool(p.get("is_ga", False))
             max_ws = float(p.get("wingspan") or (24.0 if is_ga else 36.0))
-            if len_m >= 78.0:
-                max_ws = 80.0
-            elif len_m >= 68.0:
-                max_ws = 68.5
-            elif 0.0 < len_m < 14.0 and not has_jetway:
+            if 0.0 < len_m < 14.0 and not has_jetway:
                 is_ga = True
                 max_ws = 24.0
-            elif min_neighbor_d < 18.0 and not has_jetway and len_m < 20.0:
+            elif min_non_mars_d < 21.0 and not has_jetway:
                 is_ga = True
-                max_ws = 24.0
-            elif nearest_bgl and best_d <= 40.0 and nearest_bgl.get("is_ga") and nearest_bgl.get("wingspan", 36.0) < 28.0 and not has_jetway:
+                max_ws = min(max_ws, 24.0)
+            elif nearest_bgl and best_d <= 32.0 and nearest_bgl.get("is_ga") and nearest_bgl.get("wingspan", 36.0) < 28.0 and not has_jetway and min_non_mars_d < 29.0:
                 is_ga = True
                 max_ws = float(nearest_bgl.get("wingspan", 24.0))
 
-            if nearest_bgl and best_d <= 40.0 and not is_ga:
+            if nearest_bgl and best_d <= 40.0 and not is_ga and not nearest_bgl.get("is_ga"):
                 max_ws = max(max_ws, float(nearest_bgl.get("wingspan", 36.0)))
 
             gates[ref] = {
@@ -6073,7 +7586,8 @@ class GateFinderBackend:
                 "terminal": p.get("terminal", ""),
                 "has_jetway": has_jetway,
                 "is_ga": is_ga,
-                "wingspan": max_ws
+                "wingspan": max_ws,
+                "min_neighbor_d": round(min_non_mars_d, 1) if min_non_mars_d < 9000.0 else 999.0,
             }
 
         self.osm_cache[cache_key] = gates
@@ -6147,8 +7661,27 @@ class GateFinderBackend:
             elif not t_name:
                 unnamed_terminals.append(t_pts)
 
+        named_aprons = []
+        for a_poly in (chart or {}).get("aprons", []):
+            a_name = (a_poly.get("name") or a_poly.get("ref") or "").strip()
+            a_pts = a_poly.get("points") or []
+            if a_name and len(a_pts) >= 3:
+                named_aprons.append((a_name, a_pts))
+
+        def _point_in_poly_ll(lat_p, lon_p, poly_pts):
+            inside = False
+            n_v = len(poly_pts)
+            j_v = n_v - 1
+            for i_v in range(n_v):
+                yi, xi = poly_pts[i_v][0], poly_pts[i_v][1]
+                yj, xj = poly_pts[j_v][0], poly_pts[j_v][1]
+                if ((yi > lat_p) != (yj > lat_p)) and (lon_p < (xj - xi) * (lat_p - yi) / ((yj - yi) or 1e-12) + xi):
+                    inside = not inside
+                j_v = i_v
+            return inside
+
         def _infer_spatial_terminal(lat_v, lon_v):
-            if lat_v is None or lon_v is None or not named_terminals:
+            if lat_v is None or lon_v is None:
                 return ""
             best_t = ""
             best_d = 9999.0
@@ -6158,16 +7691,23 @@ class GateFinderBackend:
                     if d < best_d:
                         best_d = d
                         best_t = t_name
-            if best_d > 145.0:
-                return ""
-            # If stand is > 85m from the nearest named terminal, but sits right next (<= 55m) to an unnamed terminal building,
-            # do not falsely assign the distant named terminal (e.g. EGKK South Terminal vs North Terminal).
-            if best_d > 85.0 and unnamed_terminals:
-                for u_pts in unnamed_terminals:
-                    for pt in u_pts:
-                        if haversine(lat_v, lon_v, pt[0], pt[1]) <= 55.0:
-                            return ""
-            return best_t
+            if best_t and best_d <= 145.0:
+                # If stand is > 85m from the nearest named terminal, but sits right next (<= 55m) to an unnamed terminal building,
+                # do not falsely assign the distant named terminal (e.g. EGKK South Terminal vs North Terminal).
+                if best_d > 85.0 and unnamed_terminals:
+                    for u_pts in unnamed_terminals:
+                        for pt in u_pts:
+                            if haversine(lat_v, lon_v, pt[0], pt[1]) <= 55.0:
+                                best_t = ""
+                                break
+                        if not best_t:
+                            break
+                if best_t:
+                    return best_t
+            for a_name, a_pts in named_aprons:
+                if _point_in_poly_ll(lat_v, lon_v, a_pts):
+                    return a_name
+            return ""
 
         # CASE A: 3rd-Party Addon with GSX Profile Installed -> Fuse GSX stands with OSM (< 18m)
         if icao_u in self.data and self.data[icao_u]:
@@ -6226,53 +7766,68 @@ class GateFinderBackend:
                     enriched_cache[cache_key] = g
                     coherent_db[al_k].append(g)
 
-            # Supplement GSX profiles that only define commercial terminal gates with any BGL/OSM GA stands (> 35m away)
+            # Supplement GSX profiles with ANY missing active MSFS BGL stands (> 22m away, including APRON 5 / RAMP_GA* / CARGO / DOCK_GA)
             gsx_all = list(enriched_cache.values())
-            if not any(g_item.get("is_ga") for g_item in gsx_all):
-                gsx_tokens = {clean_gate_token(g_item.get("name", "")) for g_item in gsx_all}
-                gsx_coords = [(g_item["lat"], g_item["lon"]) for g_item in gsx_all if g_item.get("lat") is not None and g_item.get("lon") is not None]
-                if "ANY" not in coherent_db:
-                    coherent_db["ANY"] = []
-                bgl_db_a = self.builtin_data.get(icao_u) or {}
-                seen_bgl_ga = set()
-                for al_list_a in bgl_db_a.values():
-                    for bg in al_list_a:
-                        if not bg.get("is_ga") or bg.get("lat") is None or bg.get("lon") is None:
-                            continue
-                        b_key = (bg.get("name"), bg.get("lat"), bg.get("lon"))
-                        if b_key in seen_bgl_ga:
-                            continue
-                        seen_bgl_ga.add(b_key)
-                        min_d_gsx = min((haversine(bg["lat"], bg["lon"], glat, glon) for glat, glon in gsx_coords), default=9999.0)
-                        if min_d_gsx <= 35.0:
-                            continue
-                        bg_name = str(bg.get("name") or "").strip()
-                        bg_tok = clean_gate_token(bg_name)
-                        if bg_tok in gsx_tokens:
-                            bg_name = f"GA {bg_name}"
-                            bg_tok = clean_gate_token(bg_name)
-                        if bg_tok in gsx_tokens:
-                            continue
-                        gsx_tokens.add(bg_tok)
-                        sp_t = _infer_spatial_terminal(bg["lat"], bg["lon"]) or "General Aviation Apron"
-                        coherent_db["ANY"].append({
-                            "name": bg_name,
-                            "raw_name": bg.get("name", bg_name),
-                            "osm_ref": "",
-                            "py_aircraft_types": [],
-                            "wingspan": float(bg.get("wingspan", 20.0)),
-                            "terminal": sp_t,
-                            "type": "STAND",
-                            "lat": bg["lat"],
-                            "lon": bg["lon"],
-                            "heading": bg.get("heading"),
-                            "no_pushback": False,
-                            "has_jetway": False,
-                            "is_cargo": False,
-                            "is_ga": True,
-                            "is_military": False,
-                            "airlines": [],
-                        })
+            gsx_tokens = {clean_gate_token(g_item.get("msfs_stand") or g_item.get("name") or "") for g_item in gsx_all}
+            gsx_coords = [(g_item["lat"], g_item["lon"]) for g_item in gsx_all if g_item.get("lat") is not None and g_item.get("lon") is not None]
+            if "ANY" not in coherent_db:
+                coherent_db["ANY"] = []
+            bgl_recs_a, bgl_src_a = self._get_bgl_parking_index(icao_u)
+            allow_bgl_supp_a = bool(
+                bgl_recs_a
+                and (
+                    bgl_src_a in ("live_simconnect", "installed_bgl")
+                    or (bgl_src_a == "default_db" and not self._has_third_party_scenery_for_airport(icao_u))
+                )
+            )
+            if allow_bgl_supp_a:
+                seen_bgl_a = set()
+                for bg in bgl_recs_a:
+                    if bg.get("lat") is None or bg.get("lon") is None:
+                        continue
+                    b_key = (bg.get("msfs_stand"), round(float(bg["lat"]), 5), round(float(bg["lon"]), 5))
+                    if b_key in seen_bgl_a:
+                        continue
+                    seen_bgl_a.add(b_key)
+                    min_d_gsx = min((haversine(bg["lat"], bg["lon"], glat, glon) for glat, glon in gsx_coords), default=9999.0)
+                    if min_d_gsx <= 22.0:
+                        continue
+                    bg_msfs = str(bg.get("msfs_stand") or "").strip()
+                    if not bg_msfs:
+                        continue
+                    bg_tok = clean_gate_token(bg_msfs)
+                    if bg_tok in gsx_tokens and min_d_gsx <= 60.0:
+                        continue
+                    gsx_tokens.add(bg_tok)
+                    ptype_a = int(bg.get("ptype") or 0)
+                    rad_a = float(bg.get("radius") or 18.0)
+                    is_ga_a = bool(ptype_a in (1, 2) or (ptype_a == 3 and rad_a < 18.0) or (ptype_a == 11 and rad_a < 16.0))
+                    is_cargo_a = bool(ptype_a == 5)
+                    is_mil_a = bool(ptype_a in (6, 7))
+                    sp_t = _infer_spatial_terminal(bg["lat"], bg["lon"]) or ("Cargo Apron" if is_cargo_a else ("Military Apron" if is_mil_a else ("General Aviation Apron" if is_ga_a else "Main Apron")))
+                    coherent_db["ANY"].append({
+                        "name": bg_msfs,
+                        "raw_name": bg.get("raw_name", bg_msfs),
+                        "msfs_stand": bg_msfs,
+                        "msfs_exact": True,
+                        "bgl_source": bgl_src_a,
+                        "ptype": ptype_a,
+                        "radius": round(rad_a, 2),
+                        "osm_ref": "",
+                        "py_aircraft_types": [],
+                        "wingspan": max(round(rad_a * 2.0, 1), 20.0),
+                        "terminal": sp_t,
+                        "type": "RAMP" if (is_cargo_a or is_mil_a) else ("GATE" if bg.get("has_jetway") else "STAND"),
+                        "lat": bg["lat"],
+                        "lon": bg["lon"],
+                        "heading": bg.get("heading"),
+                        "no_pushback": False,
+                        "has_jetway": bool(bg.get("has_jetway", False)),
+                        "is_cargo": is_cargo_a,
+                        "is_ga": is_ga_a,
+                        "is_military": is_mil_a,
+                        "airlines": [],
+                    })
 
             self.coherent_airports[icao_u] = coherent_db
             return coherent_db
@@ -6286,35 +7841,80 @@ class GateFinderBackend:
                 for sec_k, py_val in ex_m.items():
                     s_n, t_n, is_dis = py_val[:3]
                     py_ac = py_val[3] if len(py_val) > 3 else []
+                    py_al_tok = py_val[4] if len(py_val) > 4 else ""
                     tok_s = clean_gate_token(s_n)
                     if tok_s:
-                        standalone_py_exact[tok_s] = (s_n, t_n, is_dis, py_ac)
+                        standalone_py_exact[tok_s] = (s_n, t_n, is_dis, py_ac, py_al_tok)
                     parts_sk = sec_k.split()
                     if parts_sk:
                         tok_raw = clean_gate_token(parts_sk[-1])
                         if tok_raw and tok_raw not in standalone_py_exact:
-                            standalone_py_exact[tok_raw] = (s_n, t_n, is_dis, py_ac)
+                            standalone_py_exact[tok_raw] = (s_n, t_n, is_dis, py_ac, py_al_tok)
 
             coherent_db = {"ANY": []}
-            bgl_db = self.builtin_data.get(icao_u) or {}
-            # Build flat list of unique BGL stands with their airlines list
+            # Build flat list of 100% unique active BGL stands (live_simconnect -> multi-layer installed_bgl -> default_db)
             bgl_map = {}
-            for al_code, al_list in bgl_db.items():
-                for bg in al_list:
-                    b_key = (bg.get("name"), bg.get("lat"), bg.get("lon"))
+            bgl_recs_b, bgl_src_b = self._get_bgl_parking_index(icao_u)
+            if bgl_recs_b and bgl_src_b in ("live_simconnect", "installed_bgl"):
+                for rec_b in bgl_recs_b:
+                    b_key = (rec_b.get("msfs_stand"), round(float(rec_b["lat"]), 5), round(float(rec_b["lon"]), 5))
                     if b_key not in bgl_map:
-                        b_copy = dict(bg)
-                        b_copy["airlines"] = set()
-                        bgl_map[b_key] = b_copy
-                    if al_code != "ANY":
-                        bgl_map[b_key]["airlines"].add(al_code)
+                        ptype_b = int(rec_b.get("ptype") or 0)
+                        rad_b = float(rec_b.get("radius") or 18.0)
+                        is_ga_b = bool(ptype_b in (1, 2) or (ptype_b == 3 and rad_b < 18.0) or (ptype_b == 11 and rad_b < 16.0))
+                        bgl_map[b_key] = {
+                            "name": rec_b["msfs_stand"],
+                            "raw_name": rec_b.get("raw_name") or rec_b["msfs_stand"],
+                            "msfs_stand": rec_b["msfs_stand"],
+                            "msfs_exact": True,
+                            "bgl_source": bgl_src_b,
+                            "ptype": ptype_b,
+                            "radius": round(rad_b, 2),
+                            "wingspan": max(round(rad_b * 2.0, 1), 20.0),
+                            "lat": rec_b["lat"],
+                            "lon": rec_b["lon"],
+                            "heading": rec_b.get("heading"),
+                            "has_jetway": bool(rec_b.get("has_jetway", False)),
+                            "is_ga": is_ga_b,
+                            "is_cargo": bool(ptype_b == 5),
+                            "is_military": bool(ptype_b in (6, 7)),
+                            "bgl_ramp_ga_large": bool(ptype_b in (3, 4) and rad_b >= 18.0),
+                            "type": "RAMP" if ptype_b in (5, 6, 7) else ("GATE" if rec_b.get("has_jetway") else "STAND"),
+                            "airlines": set(),
+                        }
+            else:
+                bgl_db = self.builtin_data.get(icao_u) or {}
+                for al_code, al_list in bgl_db.items():
+                    for bg in al_list:
+                        b_key = (bg.get("name"), bg.get("lat"), bg.get("lon"))
+                        if b_key not in bgl_map:
+                            b_copy = dict(bg)
+                            b_copy["airlines"] = set()
+                            b_copy.setdefault("bgl_source", bgl_src_b or "default_db")
+                            bgl_map[b_key] = b_copy
+                        if al_code != "ANY":
+                            bgl_map[b_key]["airlines"].add(al_code)
             bgl_unique = list(bgl_map.values())
 
             matched_bgl_ids = set()
             existing_coh_tokens = set()
+            # Precompute exclusive 1:1 closest OSM stand for each BGL stand (<= 25m) so neighboring stands never share a BGL ID
+            bgl_best_osm_map = {}
+            for o_ref_p, o_inf_p in osm_dict.items():
+                ol_p, on_p = o_inf_p["lat"], o_inf_p["lon"]
+                for bg in bgl_unique:
+                    if bg.get("lat") is not None and bg.get("lon") is not None:
+                        d_p = haversine(ol_p, on_p, bg["lat"], bg["lon"])
+                        if d_p <= 25.0:
+                            bid = id(bg)
+                            prev = bgl_best_osm_map.get(bid)
+                            if prev is None or d_p < prev[0]:
+                                bgl_best_osm_map[bid] = (d_p, o_ref_p)
             for o_ref, o_info in osm_dict.items():
                 o_tok = clean_gate_token(o_ref)
-                py_s_name, py_t_name, py_dis, py_ac_list = standalone_py_exact.get(o_tok, (None, None, False, []))
+                py_tup = standalone_py_exact.get(o_tok, (None, None, False, [], ""))
+                py_s_name, py_t_name, py_dis, py_ac_list = py_tup[:4]
+                py_al_tok = py_tup[4] if len(py_tup) > 4 else ""
                 if py_dis:
                     continue
                 o_lat = o_info["lat"]
@@ -6329,11 +7929,16 @@ class GateFinderBackend:
                             nearest_bgl = bg
 
                 matched_bgl = nearest_bgl if (nearest_bgl and best_d <= 38.0) else None
+                is_exact_bgl_1to1 = bool(
+                    matched_bgl is not None
+                    and best_d <= 25.0
+                    and (bgl_best_osm_map.get(id(matched_bgl)) or (None, None))[1] == o_ref
+                )
                 if matched_bgl is not None:
                     matched_bgl_ids.add(id(matched_bgl))
                 has_jw = bool(o_info.get("has_jetway") or (matched_bgl and matched_bgl.get("has_jetway")))
                 max_ws = float(o_info.get("wingspan", 36.0))
-                if matched_bgl and not o_info.get("is_ga"):
+                if matched_bgl and not o_info.get("is_ga") and not matched_bgl.get("is_ga"):
                     max_ws = max(max_ws, float(matched_bgl.get("wingspan", 36.0)))
 
                 is_generic_py_t = bool(
@@ -6342,30 +7947,47 @@ class GateFinderBackend:
                 sp_term = (_infer_spatial_terminal(o_lat, o_lon) or py_t_name or "") if is_generic_py_t else (py_t_name or _infer_spatial_terminal(o_lat, o_lon))
                 sp_term = infer_airport_stand_terminal(icao_u, py_s_name or o_ref, sp_term)
                 sp_term_l = sp_term.lower()
-                is_ga = bool(
-                    o_info.get("is_ga", False)
-                    or (matched_bgl and matched_bgl.get("is_ga", False) and not has_jw)
-                    or any(
-                        kw in sp_term_l
-                        for kw in (
-                            "affaires", "general aviation", "executive", "vip",
-                            "royal terminal", "royal pavilion", "amiri", "presidential",
-                            "state terminal", "aramco", "jetex", "fbo", "private",
-                        )
+                bgl_ga_applies = bool(
+                    matched_bgl
+                    and matched_bgl.get("is_ga", False)
+                    and not has_jw
+                    and (
+                        o_info.get("min_neighbor_d", 999.0) < 29.0
+                        or max_ws < 29.0
                     )
                 )
-                is_cargo = bool(
-                    (matched_bgl and matched_bgl.get("is_cargo", False))
-                    or "cargo" in o_ref.lower()
-                    or (("fret" in sp_term_l or "cargo" in sp_term_l) and "pax" not in sp_term_l and "passenger" not in sp_term_l and "charter" not in sp_term_l)
+                is_ga = bool(
+                    o_info.get("is_ga", False)
+                    or bgl_ga_applies
+                    or is_ga_ramp_gate(py_s_name or o_ref, sp_term, "")
                 )
-                is_mil = bool(matched_bgl and matched_bgl.get("is_military", False))
-                g_type = "RAMP" if is_cargo else ("GATE" if has_jw else "STAND")
                 al_set = sorted(list(matched_bgl["airlines"])) if matched_bgl else []
+                is_cargo = is_cargo_ramp_gate(
+                    py_s_name or o_ref,
+                    sp_term,
+                    "",
+                    is_cargo=bool(matched_bgl and matched_bgl.get("is_cargo", False)),
+                    airlines=al_set,
+                )
+                is_mil = bool(
+                    (matched_bgl and matched_bgl.get("is_military", False))
+                    or any(mk in sp_term_l for mk in ("military", "militaire", "gendarmerie", "air force", "airbase"))
+                )
+                g_type = "RAMP" if is_cargo else ("GATE" if has_jw else "STAND")
 
+                bgl_clean_s = self._clean_stand_display_tok(matched_bgl["name"]) if (matched_bgl and is_exact_bgl_1to1) else ""
+                alias_b_cand = ""
+                if py_al_tok:
+                    alias_b_cand = _format_gsx_alias_label(py_al_tok, msfs_stand=bgl_clean_s or o_ref, prefer_gate_prefix=bool(has_jw))
+                elif bgl_clean_s and (py_s_name or o_ref):
+                    alias_b_cand = _format_gsx_alias_label(py_s_name or o_ref, msfs_stand=bgl_clean_s, prefer_gate_prefix=bool(has_jw))
                 gate_info = {
                     "name": py_s_name or o_ref,
                     "raw_name": matched_bgl["name"] if matched_bgl else o_ref,
+                    "msfs_stand": bgl_clean_s or self._clean_stand_display_tok(py_s_name or o_ref),
+                    "msfs_exact": bool(is_exact_bgl_1to1 or (py_s_name and matched_bgl)),
+                    "gsx_alias": alias_b_cand,
+                    "gate_alias": alias_b_cand,
                     "osm_ref": o_ref,
                     "py_aircraft_types": py_ac_list,
                     "wingspan": max_ws,
@@ -6378,6 +8000,7 @@ class GateFinderBackend:
                     "has_jetway": has_jw,
                     "is_cargo": is_cargo,
                     "is_ga": is_ga,
+                    "bgl_ramp_ga_large": bool(matched_bgl and matched_bgl.get("bgl_ramp_ga_large", False)),
                     "is_military": is_mil,
                     "airlines": al_set
                 }
@@ -6388,7 +8011,7 @@ class GateFinderBackend:
                         coherent_db[a_c] = []
                     coherent_db[a_c].append(gate_info)
 
-            # Also preserve unmatched BGL GA / non-jetway stands that were not drawn in OpenStreetMap
+            # Preserve 100% of unmatched BGL stands (APRON 5, 479, 502, 503, all RAMP_GA*, CARGO, DOCK_GA, GATE*)
             for bg in bgl_unique:
                 if id(bg) in matched_bgl_ids:
                     continue
@@ -6396,26 +8019,12 @@ class GateFinderBackend:
                 bg_lon = bg.get("lon")
                 if bg_lat is None or bg_lon is None:
                     continue
-                min_d_osm = min(
-                    (haversine(bg_lat, bg_lon, o_inf["lat"], o_inf["lon"]) for o_inf in osm_dict.values()),
-                    default=9999.0,
-                )
                 is_bg_ga = bool(bg.get("is_ga", False))
-                if min_d_osm <= (11.0 if is_bg_ga else 28.0):
-                    continue
-                bg_name = str(bg.get("name") or "").strip()
+                bg_name = str(bg.get("msfs_stand") or bg.get("name") or "").strip()
                 if not bg_name:
                     continue
                 bg_tok = clean_gate_token(bg_name)
-                if bg_tok in existing_coh_tokens:
-                    if is_bg_ga and not bg_name.upper().startswith("GA"):
-                        bg_name = f"GA {bg_name}"
-                        bg_tok = clean_gate_token(bg_name)
-                    elif not is_bg_ga and not bg_name.upper().startswith("GATE"):
-                        bg_name = f"GATE {bg_name}"
-                        bg_tok = clean_gate_token(bg_name)
-                    if bg_tok in existing_coh_tokens:
-                        continue
+                bg_msfs_clean = self._clean_stand_display_tok(bg_name)
                 sp_term = _infer_spatial_terminal(bg_lat, bg_lon)
                 if is_bg_ga and (not sp_term or sp_term in ("Main Apron", "Other")):
                     sp_term = "General Aviation Apron"
@@ -6439,8 +8048,13 @@ class GateFinderBackend:
                 )
                 al_set = sorted(list(bg.get("airlines") or []))
                 g_bgl_info = {
-                    "name": bg_name,
-                    "raw_name": bg.get("name", bg_name),
+                    "name": bg_msfs_clean or bg_name,
+                    "raw_name": bg.get("raw_name") or bg.get("name") or bg_name,
+                    "msfs_stand": bg_msfs_clean or bg_name,
+                    "msfs_exact": True,
+                    "bgl_source": bg.get("bgl_source") or bgl_src_b or "default_db",
+                    "ptype": bg.get("ptype"),
+                    "radius": bg.get("radius"),
                     "osm_ref": "",
                     "py_aircraft_types": [],
                     "wingspan": float(bg.get("wingspan", 20.0 if is_bg_ga_final else 36.0)),
@@ -6699,7 +8313,7 @@ class GateFinderBackend:
         except Exception:
             return None
 
-    def get_flight_data(self, username, on_turnaround_check=None, progress_callback=None, _mock_data=None, turnaround_keep_gate=None, auto_load=False, _preserve_departure=None):
+    def get_flight_data(self, username, on_turnaround_check=None, progress_callback=None, _mock_data=None, turnaround_keep_gate=None, auto_load=False, _preserve_departure=None, _preserve_arrival=None):
         def _report_progress(pct, msg):
             if progress_callback:
                 try:
@@ -6760,7 +8374,17 @@ class GateFinderBackend:
         params_block = data.get('params', {}) if isinstance(data.get('params'), dict) else {}
         req_id = self._clean_sb_str(params_block.get('request_id'))
         t_gen = self._clean_sb_str(params_block.get('time_generated'))
-        is_synthetic_live = req_id.startswith("LIVE_MSFS_") or req_id.startswith("MANUAL_ARR_")
+        is_synthetic_live = (
+            req_id.startswith("LIVE_MSFS_")
+            or req_id.startswith("MANUAL_ARR_")
+            or req_id.startswith("MANUAL_DEP_")
+        )
+        if not is_synthetic_live and isinstance(data, dict):
+            try:
+                import copy
+                self._last_ofp_raw_data = copy.deepcopy(data)
+            except Exception:
+                self._last_ofp_raw_data = data
 
         origin, destination = self._extract_validated_simbrief_route_icaos(
             data, auto_load=bool(auto_load), is_synthetic_live=is_synthetic_live
@@ -6777,6 +8401,8 @@ class GateFinderBackend:
 
         sb_alternates = self._extract_simbrief_alternates(data, dep_icao=origin, arr_icao=destination)
         sb_primary_alt = sb_alternates[0]["icao"] if sb_alternates else ""
+        sb_sched_dep = "" if is_synthetic_live else (origin or "")
+        sb_sched_dep_rwy = "" if is_synthetic_live else (origin_rwy or "")
         sb_sched_arr = "" if is_synthetic_live else (destination or "")
         sb_sched_arr_rwy = "" if is_synthetic_live else (dest_rwy or "")
         
@@ -6831,47 +8457,95 @@ class GateFinderBackend:
         weights_block = data.get('weights', {}) if isinstance(data.get('weights'), dict) else {}
         ofp_is_all_cargo = False
         try:
+            units_str = self._clean_sb_str(params_block.get("units")).lower()
+            is_lbs_units = units_str in ("lbs", "lb")
             pax_cnt_raw = weights_block.get("pax_count")
             cargo_raw = weights_block.get("cargo")
+            freight_added_raw = weights_block.get("freight_added")
             if pax_cnt_raw is not None and str(pax_cnt_raw).strip() != "":
-                if int(float(pax_cnt_raw)) == 0 and float(cargo_raw or 0) >= 2000.0:
+                pax_cnt_val = int(float(pax_cnt_raw))
+                cargo_num = max(
+                    float(cargo_raw or 0) if str(cargo_raw or "").strip() != "" else 0.0,
+                    float(freight_added_raw or 0) if str(freight_added_raw or "").strip() != "" else 0.0,
+                )
+                cargo_kg = cargo_num * 0.45359237 if is_lbs_units else cargo_num
+                if (pax_cnt_val == 0 and cargo_kg >= 100.0) or (1 <= pax_cnt_val <= 2 and cargo_kg >= 5000.0):
                     ofp_is_all_cargo = True
         except Exception:
             pass
+
+        ofp_rmk_cargo = False
+        try:
+            rmk_blob = (
+                f"{self._clean_sb_str(atc_block.get('flightplan_text'))} "
+                f"{self._clean_sb_str(general.get('dx_rmk'))}"
+            ).upper()
+            if rmk_blob.strip() and re.search(
+                r"\b(?:STS/CARGO|RMK/(?:[^\n\r]*?)\b(?:CARGO|FREIGHT(?:ER)?|ALL[\s\-]?CARGO|FRT))\b",
+                rmk_blob,
+            ):
+                ofp_rmk_cargo = True
+        except Exception:
+            pass
+
+        custom_cargo_ops = parse_custom_cargo_prefixes(self.config.settings.get("cargo_va_prefixes", ""))
+        effective_cargo_ops = CARGO_AIRLINE_OPERATORS | custom_cargo_ops
 
         airline_norm = normalize_airline_icao(airline)
         if not airline_norm and airline:
             airline_norm = resolve_airline_or_callsign_to_icao(airline)
         if not airline_norm and ofp_callsign:
-            cs_prefix = re.match(r"^([A-Z]{3})\d", str(ofp_callsign).strip().upper())
+            cs_prefix = re.match(r"^([A-Z]{2,4})\d", str(ofp_callsign).strip().upper())
             if cs_prefix:
-                cand_al = normalize_airline_icao(cs_prefix.group(1))
-                if cand_al in CARGO_AIRLINE_OPERATORS or cand_al in MILITARY_OPERATORS or cand_al in AIRLINE_FULL_NAMES:
-                    airline_norm = cand_al
+                raw_pfx = cs_prefix.group(1)
+                cand_al = normalize_airline_icao(raw_pfx)
+                if (
+                    raw_pfx in custom_cargo_ops
+                    or cand_al in effective_cargo_ops
+                    or cand_al in MILITARY_OPERATORS
+                    or cand_al in AIRLINE_FULL_NAMES
+                ):
+                    airline_norm = raw_pfx if raw_pfx in custom_cargo_ops else cand_al
                     if not airline:
-                        airline = cand_al
+                        airline = airline_norm
+
+        callsign_pfx_raw = ""
+        if ofp_callsign:
+            m_cs_pfx = re.match(r"^([A-Z]{2,5})\d", str(ofp_callsign).strip().upper())
+            if m_cs_pfx:
+                callsign_pfx_raw = m_cs_pfx.group(1)
 
         sc_live_match_title = ""
         sc_chk_title = getattr(self, "simconnect_manager", None)
         if sc_chk_title and (sc_chk_title.connected or getattr(sc_chk_title, "user_title", "")):
             raw_t = str(getattr(sc_chk_title, "user_title", "") or "").strip()
+            raw_liv = str(getattr(sc_chk_title, "user_livery_name", "") or "").strip()
+            comb_sim_t = f"{raw_t} {raw_liv}".strip()
             if str(ofp_id or "").startswith("LIVE_MSFS_"):
-                sc_live_match_title = raw_t
-            elif raw_t and aircraft_icao and len(aircraft_icao) >= 3:
-                # Only cross-check SimConnect livery title against SimBrief OFP if same aircraft family
-                fam_prefix = aircraft_icao[:3].upper()
-                if fam_prefix in raw_t.upper() or (base_type and base_type[:3].upper() in raw_t.upper()):
-                    sc_live_match_title = raw_t
+                sc_live_match_title = comb_sim_t
+            elif comb_sim_t and _sim_title_matches_ofp_aircraft(comb_sim_t, aircraft_icao, base_type, aircraft_name):
+                sc_live_match_title = comb_sim_t
 
         mil_flight_info = is_military_aircraft_or_flight(
             aircraft_icao, aircraft_name, base_type, airline_norm, ofp_callsign, aircraft_reg, wingspan, sim_title=sc_live_match_title
         )
         force_cargo_global = bool(self.config.settings.get("force_cargo_mode", False))
         is_military_flight_global = bool(mil_flight_info["is_military"] and not force_cargo_global)
-        is_cargo_aircraft_global = is_freighter_aircraft(aircraft_icao, aircraft_name, sim_title=sc_live_match_title)
-        builtin_cargo_global = airline_norm in CARGO_AIRLINE_OPERATORS
+        is_cargo_aircraft_global = is_freighter_aircraft(
+            aircraft_icao, aircraft_name, sim_title=sc_live_match_title, base_type=base_type
+        )
+        raw_al_u = str(airline or "").strip().upper()
+        builtin_cargo_global = bool(
+            airline_norm in effective_cargo_ops
+            or raw_al_u in effective_cargo_ops
+            or (callsign_pfx_raw and (callsign_pfx_raw in effective_cargo_ops or normalize_airline_icao(callsign_pfx_raw) in effective_cargo_ops))
+        )
+        is_auto_cargo_global = bool(
+            (is_cargo_aircraft_global or builtin_cargo_global or ofp_is_all_cargo or ofp_rmk_cargo)
+            and not is_military_flight_global
+        )
         is_cargo_carrier_global = bool(
-            (is_cargo_aircraft_global or builtin_cargo_global or ofp_is_all_cargo or force_cargo_global)
+            (is_auto_cargo_global or force_cargo_global)
             and not is_military_flight_global
         )
 
@@ -7052,6 +8726,7 @@ class GateFinderBackend:
                     c_lon = r_dict.get("lon") or default_lon
                     chart_d = self.taxi_router.fetch_airport_vector_data(icao, c_lat, c_lon, extra_stands=extra_stands)
                     r_dict["airline_code"] = normalize_airline_icao(airline)
+                    self._apply_stand_display_fields(r_dict)
                     if chart_d:
                         if r_dict.get("gate") == "GA RAMP":
                             if phase_mode == "arrival" and chart_d.get("aprons"):
@@ -7171,24 +8846,30 @@ class GateFinderBackend:
                             available_refs = mil_osm_refs
                     elif is_cargo_carrier:
                         cargo_osm_refs = []
-                        # Priority 1: Refs explicitly containing "cargo", "freight", "ramp", or starting with "R" / "C"
+                        # Priority 1A: Explicit cargo/freight/express stands (prefer non-jetway)
                         for ref in available_refs:
-                            ref_l = ref.lower()
-                            if "cargo" in ref_l or "freight" in ref_l or "ramp" in ref_l or ref_l.startswith("r") or ref_l.startswith("c"):
-                                cargo_osm_refs.append(ref)
-                        
-                        # Priority 2: Any stand/gate that does NOT have a jetway
+                            if not osm_dict[ref].get("has_jetway", False) and not osm_dict[ref].get("is_military", False):
+                                if is_cargo_ramp_gate(ref, osm_dict[ref].get("terminal", ""), "", is_cargo=bool(osm_dict[ref].get("is_cargo", False))):
+                                    cargo_osm_refs.append(ref)
+                        # Priority 1B: Non-jetway remote/cargo-prefixed stands ("ramp", "R*", "C*")
                         if not cargo_osm_refs:
                             for ref in available_refs:
-                                if not osm_dict[ref].get("has_jetway", False):
+                                if osm_dict[ref].get("has_jetway", False) or osm_dict[ref].get("is_military", False):
+                                    continue
+                                ref_l = ref.lower()
+                                if "ramp" in ref_l or ref_l.startswith("r") or ref_l.startswith("c"):
                                     cargo_osm_refs.append(ref)
-                                    
+                        # Priority 2: Any stand/gate without a jetway (excluding military)
+                        if not cargo_osm_refs:
+                            for ref in available_refs:
+                                if not osm_dict[ref].get("has_jetway", False) and not osm_dict[ref].get("is_military", False):
+                                    cargo_osm_refs.append(ref)
                         if cargo_osm_refs:
                             available_refs = cargo_osm_refs
                     elif is_ga_flight:
                         ga_osm_refs = [
                             ref for ref in available_refs
-                            if (osm_dict[ref].get("is_ga") or is_ga_ramp_gate(ref))
+                            if (osm_dict[ref].get("is_ga") or is_ga_ramp_gate(ref, osm_dict[ref].get("terminal", "")))
                             and not osm_dict[ref].get("has_jetway", False)
                         ]
                         if not ga_osm_refs:
@@ -7200,6 +8881,16 @@ class GateFinderBackend:
                         if ga_osm_refs:
                             ga_osm_refs.sort(key=lambda r: abs(float(osm_dict[r].get("wingspan", 24.0)) - wingspan))
                             available_refs = ga_osm_refs[:max(5, min(12, len(ga_osm_refs)))]
+                    else:
+                        pax_osm_refs = [
+                            ref for ref in available_refs
+                            if not osm_dict[ref].get("is_ga", False)
+                            and not osm_dict[ref].get("is_military", False)
+                            and not is_ga_ramp_gate(ref, osm_dict[ref].get("terminal", ""))
+                            and "cargo" not in ref.lower()
+                        ]
+                        if pax_osm_refs:
+                            available_refs = pax_osm_refs
 
                     if self.config.settings.get("check_online_traffic", True):
                         try:
@@ -7477,14 +9168,14 @@ class GateFinderBackend:
                 return True
                 
             def is_cargo_gate(g):
-                if g.get('is_cargo'):
-                    return True
-                name_lower = g['name'].lower()
-                term_lower = (g.get('terminal') or '').lower()
-                g_type_lower = g.get('type', '').lower()
-                if "cargo" in name_lower or "cargo" in term_lower or "cargo" in g_type_lower:
-                    return True
-                return False
+                return is_cargo_ramp_gate(
+                    g['name'],
+                    g.get('terminal'),
+                    g.get('type'),
+                    is_cargo=bool(g.get('is_cargo')),
+                    airlines=g.get('_norm_airlines'),
+                    extra_cargo_operators=custom_cargo_ops,
+                )
 
             def is_military_gate(g):
                 return is_military_stand_gate(g['name'], g.get('terminal'), g.get('type'), bool(g.get('is_military')))
@@ -7492,7 +9183,7 @@ class GateFinderBackend:
             def is_ga_or_biz_stand(g):
                 if is_cargo_gate(g) or is_military_gate(g) or g.get('has_jetway'):
                     return False
-                if g.get('is_ga'):
+                if g.get('is_ga') or g.get('bgl_ramp_ga_large'):
                     return True
                 if is_ga_ramp_gate(g['name'], g.get('terminal'), g.get('type')):
                     return True
@@ -7523,19 +9214,29 @@ class GateFinderBackend:
                         if not g.get('has_jetway'):
                             preferred_gates.append(g)
             elif is_cargo_carrier:
-                # Priority 1: Explicit cargo gates
+                # Priority 1A: Explicit / keyword / pure-cargo-operator stands without jetways
                 for g in compatible_gates:
-                    if is_cargo_gate(g):
+                    if is_cargo_gate(g) and not g.get('has_jetway') and not is_military_gate(g):
                         preferred_gates.append(g)
-                # Priority 2: Ramps / Stands without jetways that are NOT passenger, NOT military, NOT GA
+                # Priority 1B: Explicit / pure-cargo-operator stands even if BGL tagged as GATE_HEAVY
                 if not preferred_gates:
                     for g in compatible_gates:
-                        if not is_passenger_gate(g) and not is_military_gate(g) and not g.get('is_ga') and not g.get('has_jetway'):
+                        if is_cargo_gate(g) and not is_military_gate(g):
                             preferred_gates.append(g)
-                # Priority 3: Any stand/ramp without jetway
+                # Priority 2: Non-jetway remote / parking / RAMP_GA_LARGE stands (excluding military and small GA/FBO)
                 if not preferred_gates:
                     for g in compatible_gates:
-                        if not g.get('has_jetway'):
+                        if (
+                            not g.get('has_jetway')
+                            and not is_military_gate(g)
+                            and not g.get('is_ga')
+                            and not is_ga_ramp_gate(g['name'], g.get('terminal'), g.get('type'))
+                        ):
+                            preferred_gates.append(g)
+                # Priority 3: Any stand/ramp without jetway (still excluding military stands)
+                if not preferred_gates:
+                    for g in compatible_gates:
+                        if not g.get('has_jetway') and not is_military_gate(g):
                             preferred_gates.append(g)
             elif is_ga_flight:
                 # Priority 1: Explicit GA / Business Aviation / FBO / Ramp stands without jetways
@@ -7740,6 +9441,25 @@ class GateFinderBackend:
                         elif al_c in non_schengen_airline_set:
                             votes[1] += 1
 
+            pax_terminal_anchors = []
+            if not is_cargo_carrier and not is_ga_flight and not is_military_flight:
+                for g_anc in available_gates:
+                    if g_anc.get("lat") is None or g_anc.get("lon") is None:
+                        continue
+                    if g_anc.get("is_ga") or g_anc.get("is_cargo") or g_anc.get("is_military"):
+                        continue
+                    anc_term_l = (g_anc.get("terminal") or get_terminal(g_anc["name"], icao) or "").lower()
+                    anc_als = (g_anc.get("_norm_airlines") or set()) - BUSINESS_AVIATION_OPERATORS
+                    has_pax_term_lbl = any(
+                        tk in anc_term_l
+                        for tk in ("terminal", "concourse", "pier", "hall", "jetée", "jetee", "satellite", "commercial", "passenger")
+                    ) and not any(
+                        bk in anc_term_l
+                        for bk in ("general aviation", "aviation générale", "aviation generale", "affaires", "vip", "royal", "military", "cargo")
+                    )
+                    if g_anc.get("has_jetway") or anc_als or has_pax_term_lbl:
+                        pax_terminal_anchors.append((float(g_anc["lat"]), float(g_anc["lon"])))
+
             def score_candidate_gate(g):
                 score = 0.0
                 g_als = g.get("_norm_airlines") or set()
@@ -7825,9 +9545,28 @@ class GateFinderBackend:
                     if _match_terminal_against_rules(g, alliance_cloud_rules) is not None:
                         score += 75.0
 
-                if not is_cargo_carrier and not is_ga_flight and not is_military_flight and ("remote" in g_term_l or g_term_l.startswith("parking")):
-                    if not (is_user_lcc and not has_jw):
-                        score -= 95.0
+                if not is_cargo_carrier and not is_ga_flight and not is_military_flight:
+                    if g.get("is_ga") or g.get("is_military") or is_ga_ramp_gate(g["name"], g_term, g.get("type")):
+                        score -= 650.0
+                    elif g_ws < 28.5 and wingspan >= 28.0:
+                        score -= 550.0
+                    if "remote" in g_term_l or g_term_l.startswith("parking"):
+                        if not (is_user_lcc and not has_jw):
+                            score -= 95.0
+                    if pax_terminal_anchors and g.get("lat") is not None and g.get("lon") is not None:
+                        d_pax_min = min(
+                            haversine(float(g["lat"]), float(g["lon"]), a_lat, a_lon)
+                            for a_lat, a_lon in pax_terminal_anchors
+                        )
+                        if d_pax_min <= 280.0:
+                            score += 125.0
+                        elif d_pax_min > 360.0 and not g_als and not has_jw:
+                            is_named_pax_term = any(
+                                tk in g_term_l
+                                for tk in ("terminal", "concourse", "pier", "hall", "satellite", "commercial", "passenger")
+                            )
+                            if not is_named_pax_term:
+                                score -= 240.0
 
                 # 3. Geopolitical & Customs / Schengen Zone Intelligence (Origin <-> Destination)
                 if not is_cargo_carrier and not is_ga_flight and not is_military_flight:
@@ -7874,7 +9613,14 @@ class GateFinderBackend:
                 elif is_cargo_carrier:
                     if is_cargo_gate(g):
                         score += 500.0
-                    score += 120.0 if not has_jw else -250.0
+                    elif g_all_als & effective_cargo_ops:
+                        # Cargo VA / visiting freighter affinity for aprons serving known cargo operators
+                        score += 300.0
+                    if is_military_gate(g):
+                        score -= 220.0
+                    elif is_ga_or_biz_stand(g) and not g.get("bgl_ramp_ga_large"):
+                        score -= 140.0
+                    score += 120.0 if not has_jw else -400.0
                 elif is_ga_flight:
                     if is_ga_or_biz_stand(g):
                         score += 480.0
@@ -8105,7 +9851,9 @@ class GateFinderBackend:
                 al_name = "Cargo Operations"
             elif code_u == "PAX":
                 al_name = "Commercial Passenger"
-            elif code_u.startswith("AF") or code_u.startswith("VAF"):
+            elif code_u == "AFL":
+                al_name = "Aeroflot"
+            elif code_u.startswith("AFR") or code_u in ("AFV", "AFVA") or code_u.startswith("VAF"):
                 al_name = "Air France Virtuelle"
             elif code_u.startswith("DLH") or code_u.startswith("LH"):
                 al_name = "Lufthansa Virtuelle"
@@ -8146,6 +9894,17 @@ class GateFinderBackend:
             dep_data = prev_dep_snapshot
             arr_data = process_airport(destination, "arrival", dest_rwy)
             _report_progress(0.85, f"Computing arrival stand & taxi route ({destination})...")
+        elif _preserve_arrival is not None:
+            prev_arr_snapshot, prev_arr_vacated, prev_locked_exit = _preserve_arrival
+            self.taxi_router.dep_runway_entered.clear()
+            self._last_dep_route_pos = None
+            self._last_dep_route_key = None
+            if hasattr(self, "coherent_airports") and isinstance(self.coherent_airports, dict) and origin:
+                self.coherent_airports.pop(origin.upper(), None)
+            _report_progress(0.35, f"Loading departure airport data ({origin})...")
+            dep_data = process_airport(origin, "departure", origin_rwy)
+            arr_data = prev_arr_snapshot
+            _report_progress(0.85, f"Computing departure stand & taxi route ({origin})...")
         else:
             self.taxi_router.dep_runway_entered.clear()
             self.taxi_router.arr_vacated_runway.clear()
@@ -8176,7 +9935,7 @@ class GateFinderBackend:
         stand_decision_made = False
         is_same_ofp_cold_resume = False
         saved_dep_gate_for_ofp = None
-        if _preserve_departure is None and prev_flight_snapshot is None and ofp_id:
+        if _preserve_departure is None and _preserve_arrival is None and prev_flight_snapshot is None and ofp_id:
             try:
                 p_sess = self._get_session_state_path()
                 if os.path.exists(p_sess):
@@ -8378,11 +10137,12 @@ class GateFinderBackend:
                     except Exception:
                         pass
         # Restore persisted session gates/runways/latches ONLY if restarting GateFinder cold on the exact same OFP
-        if _preserve_departure is None and prev_flight_snapshot is None:
+        if _preserve_departure is None and _preserve_arrival is None and prev_flight_snapshot is None:
             self._restore_session_state_if_matching(
                 origin, destination, dep_data, arr_data,
                 ofp_id=ofp_id,
-                skip_dep_gate=stand_decision_made
+                skip_dep_gate=stand_decision_made,
+                is_cargo_flight=bool(is_cargo_carrier_global),
             )
             for ph_d, ph_icao, ph_rwy in ((dep_data, origin, origin_rwy), (arr_data, destination, dest_rwy)):
                 if ph_d and ph_d.get("gate") and ph_icao:
@@ -8407,6 +10167,17 @@ class GateFinderBackend:
                 arr_data["lat"] = m_var["lat"]
                 arr_data["lon"] = m_var["lon"]
                 arr_data["max_wingspan"] = m_var["wingspan"]
+        elif _preserve_arrival is not None and dep_data and dep_data.get("gate") and origin:
+            m_var = self.resolve_mars_stand_variant_for_aircraft(
+                origin, dep_data["gate"],
+                gate_lat=dep_data.get("lat"), gate_lon=dep_data.get("lon"),
+                aircraft_wingspan=wingspan
+            )
+            if m_var and clean_gate_token(m_var["name"]) != clean_gate_token(dep_data["gate"]):
+                dep_data["gate"] = m_var["name"]
+                dep_data["lat"] = m_var["lat"]
+                dep_data["lon"] = m_var["lon"]
+                dep_data["max_wingspan"] = m_var["wingspan"]
 
         style_key = self.config.settings.get("map_style", "Satellite Imagery")
         style_mapping = {
@@ -8436,9 +10207,12 @@ class GateFinderBackend:
             "is_ga_flight": bool(ga_flight_info.get("is_ga")),
             "ga_category": ga_flight_info.get("category", ""),
             "is_cargo_flight": bool(is_cargo_carrier_global),
+            "is_cargo_auto": bool(is_auto_cargo_global),
             "is_military_flight": bool(is_military_flight_global),
             "simbrief_alternates": sb_alternates,
             "simbrief_alternate": sb_primary_alt,
+            "simbrief_scheduled_departure": sb_sched_dep,
+            "simbrief_scheduled_dep_rwy": sb_sched_dep_rwy,
             "simbrief_scheduled_arrival": sb_sched_arr,
             "simbrief_scheduled_arr_rwy": sb_sched_arr_rwy,
             "departure": dep_data,
@@ -8465,11 +10239,34 @@ class GateFinderBackend:
                         self.interop_hub.active_decision["departure"] = _prev_dep_dec
                     if _prev_dep_st is not None:
                         self.interop_hub.state["departure"] = _prev_dep_st
+            elif _preserve_arrival is not None:
+                with self.interop_hub.lock:
+                    _prev_arr_rwy_ovr = self.interop_hub._user_overridden_rwy.get("arrival")
+                    _prev_arr_dec = self.interop_hub.active_decision.get("arrival")
+                    _prev_arr_st = self.interop_hub.state.get("arrival")
+                self.interop_hub.on_flight_loaded(self.current_flight_data)
+                with self.interop_hub.lock:
+                    self.interop_hub._user_overridden_rwy["arrival"] = _prev_arr_rwy_ovr
+                    if _prev_arr_dec is not None:
+                        self.interop_hub.active_decision["arrival"] = _prev_arr_dec
+                    if _prev_arr_st is not None:
+                        self.interop_hub.state["arrival"] = _prev_arr_st
             else:
                 self.interop_hub.on_flight_loaded(self.current_flight_data)
             if self.current_flight_data.get("arrival"):
                 self.current_flight_data["arrival"]["gsx_status"] = self.interop_hub.get_arrival_gsx_status()
         self._save_session_state()
+
+        # Auto-generate gatefinder_<ICAO>.ini + .py in background for standard default airports
+        # (strictly skips Asobo/Microsoft handcrafted airports, payware sceneries, and existing custom GSX profiles)
+        if hasattr(self, "gsx_generator") and self.gsx_generator is not None:
+            for _ag_ph in ("departure", "arrival"):
+                _ag_apt = self.current_flight_data.get(_ag_ph)
+                if isinstance(_ag_apt, dict) and _ag_apt.get("icao"):
+                    try:
+                        self.gsx_generator.auto_generate_if_eligible_async(_ag_apt["icao"], allow_osm_fetch=False)
+                    except Exception:
+                        pass
 
         return self.current_flight_data
 
@@ -8507,7 +10304,9 @@ class GateFinderBackend:
         seen_toks = {clean_gate_token(base_name)}
 
         coherent_map = getattr(self, "coherent_airports", {}) or {}
-        for db in (coherent_map.get(icao_u), self.data.get(icao_u), self.builtin_data.get(icao_u)):
+        primary_mars_dbs = [d for d in (coherent_map.get(icao_u), self.data.get(icao_u)) if d and isinstance(d, dict)]
+        mars_dbs = primary_mars_dbs if primary_mars_dbs else ([self.builtin_data.get(icao_u)] if self.builtin_data.get(icao_u) else [])
+        for db in mars_dbs:
             if not db or not isinstance(db, dict):
                 continue
             for al_list in db.values():
@@ -8569,10 +10368,21 @@ class GateFinderBackend:
         best_dist = 9999.0
 
         coherent_map = getattr(self, "coherent_airports", {}) or {}
-        for db in (coherent_map.get(icao_u), self.data.get(icao_u), self.builtin_data.get(icao_u)):
-            if not db:
-                continue
+        primary_live_dbs = [d for d in (coherent_map.get(icao_u), self.data.get(icao_u)) if d]
+        for db in primary_live_dbs:
             for al_list in db.values():
+                for g in al_list:
+                    glat, glon = g.get("lat"), g.get("lon")
+                    gname = str(g.get("name") or "").strip()
+                    if gname and glat is not None and glon is not None:
+                        d = haversine(u_lat, u_lon, float(glat), float(glon))
+                        if d < best_dist:
+                            best_dist = d
+                            best_stand = g
+        # Only fall back to default MSFS `builtin_data` when no installed GSX/coherent stand is within 25m
+        # (prevents stale default Asobo ghost stands like LIRF 422 from overriding payware GSX stand 405).
+        if (best_stand is None or best_dist > 25.0) and self.builtin_data.get(icao_u):
+            for al_list in self.builtin_data[icao_u].values():
                 for g in al_list:
                     glat, glon = g.get("lat"), g.get("lon")
                     gname = str(g.get("name") or "").strip()
@@ -8722,10 +10532,15 @@ class GateFinderBackend:
         mil_info = is_military_aircraft_or_flight(
             ac_icao, disp_name, ac_icao, al_code, raw_al, raw_reg, ws_m, sim_title=f"{raw_title} {raw_livery}".strip()
         )
-        is_mil_live = bool(mil_info.get("is_military"))
+        force_cargo_live = bool(self.config.settings.get("force_cargo_mode", False))
+        custom_cargo_live = parse_custom_cargo_prefixes(self.config.settings.get("cargo_va_prefixes", ""))
+        eff_cargo_live = CARGO_AIRLINE_OPERATORS | custom_cargo_live
+        is_mil_live = bool(mil_info.get("is_military") and not force_cargo_live)
         is_cargo_live = (not is_mil_live) and (
-            is_freighter_aircraft(ac_icao, disp_name, sim_title=f"{raw_title} {raw_livery}".strip())
-            or (al_code in CARGO_AIRLINE_OPERATORS)
+            force_cargo_live
+            or is_freighter_aircraft(ac_icao, disp_name, sim_title=f"{raw_title} {raw_livery}".strip())
+            or (al_code in eff_cargo_live)
+            or (raw_al in eff_cargo_live)
         )
 
         if is_mil_live:
@@ -8775,7 +10590,9 @@ class GateFinderBackend:
 
         # 1. Check in-memory stand databases
         coherent_map = getattr(self, "coherent_airports", {}) or {}
-        for db in (coherent_map.get(icao_u), self.data.get(icao_u), self.builtin_data.get(icao_u)):
+        primary_mars_dbs = [d for d in (coherent_map.get(icao_u), self.data.get(icao_u)) if d and isinstance(d, dict)]
+        mars_dbs = primary_mars_dbs if primary_mars_dbs else ([self.builtin_data.get(icao_u)] if self.builtin_data.get(icao_u) else [])
+        for db in mars_dbs:
             if not db or not isinstance(db, dict):
                 continue
             for g_list in db.values():
@@ -8834,7 +10651,7 @@ class GateFinderBackend:
         except Exception:
             pass
 
-        return None, None, self.airport_names.get(icao_u, icao_u)
+        return None, None, self.get_airport_display_name(icao_u, self.airport_names.get(icao_u, ""))
 
     def _distance_to_chart_airfield(self, u_lat, u_lon, ch_d):
         if not isinstance(ch_d, dict):
@@ -9089,6 +10906,11 @@ class GateFinderBackend:
                 "dist_m": round(best_dist, 1),
             }
             gps_cache[grid_key] = res
+            if hasattr(self, "gsx_generator") and self.gsx_generator is not None:
+                try:
+                    self.gsx_generator.auto_generate_if_eligible_async(best_icao, allow_osm_fetch=False)
+                except Exception:
+                    pass
             return res
 
         # 2. Fallback: query OpenStreetMap bounding box for VFR/GA airfields not in builtin_data (e.g. LFPN, LFPZ)
@@ -9176,6 +10998,7 @@ class GateFinderBackend:
             phrases.update({
                 "BRUSSELS AIRLINES": "BEL", "BRUSSELS": "BEL",
                 "AIR FRANCE": "AFR", "AIRFRANCE": "AFR",
+                "AEROFLOT": "AFL",
                 "BRITISH AIRWAYS": "BAW", "SPEEDBIRD": "BAW",
                 "LUFTHANSA": "DLH", "LUFTHANSA CITYLINE": "CLH",
                 "KLM ROYAL DUTCH": "KLM", "KLM CITYHOPPER": "KLM", "KLM": "KLM",
@@ -9830,6 +11653,240 @@ class GateFinderBackend:
             progress_callback=progress_callback,
         )
 
+    def _resolve_manual_flight_aircraft_defaults(self):
+        """
+        Returns aircraft metadata for manual Departure/Arrival entry when no SimBrief OFP is loaded yet:
+        - Uses live SimConnect aircraft telemetry whenever MSFS is connected or has reported aircraft data.
+        - Defaults to a standard narrowbody airliner (A320, 35.8m) when SimConnect is offline so offline
+          manual airport exploration assigns commercial stands cleanly.
+        """
+        sc = getattr(self, "simconnect_manager", None)
+        has_live_ac = bool(
+            sc
+            and (
+                sc.connected
+                or getattr(sc, "user_title", "")
+                or getattr(sc, "user_atc_model", "")
+                or getattr(sc, "user_sim_wingspan", None) is not None
+            )
+        )
+        if has_live_ac:
+            ac_prof = self.get_live_msfs_aircraft_profile()
+            ac_icao = ac_prof.get("icao") or "GA"
+            ac_name = ac_prof.get("name") or ac_icao
+            ac_reg = ac_prof.get("registration") or ""
+            ac_al = ac_prof.get("airline") or ""
+            ac_ws = float(ac_prof.get("wingspan") or 14.0)
+            return ac_icao, ac_name, ac_reg, ac_al, ac_ws
+        return "A320", "AIRBUS A320", "", "", 35.8
+
+    def change_departure_airport(self, new_dep_icao, progress_callback=None):
+        """
+        Manually sets or changes the Departure Airport to any 3/4-letter ICAO airport.
+        - Validates that `new_dep_icao` resolves to real airport coordinates before mutating state.
+        - Rejects changes while airborne (departure phase is locked after wheels-off).
+        - If a flight is already loaded, preserves the entire arrival state, aircraft specs, airline,
+          SimBrief alternates, scheduled departure/arrival, and `ofp_id`, recomputing ONLY the departure
+          airport (active runway, stand assignment, VATSIM/IVAO check, Lido vector chart, and A* taxi route).
+        - If no flight is loaded yet, initializes a flight starting at `new_dep_icao`.
+        """
+        target_u = re.sub(r"[^A-Z0-9]", "", str(new_dep_icao or "").strip().upper())[:4]
+        if len(target_u) < 3:
+            raise ValueError("Please enter a valid 3 or 4-letter airport ICAO code.")
+
+        sc = getattr(self, "simconnect_manager", None)
+        if (
+            sc
+            and sc.connected
+            and not getattr(sc, "in_menu", False)
+            and sc.user_on_ground is False
+            and float(sc.user_gs or 0.0) >= 35.0
+        ):
+            raise ValueError("Departure airport is locked while airborne. Use Arrival to set or divert to an airport.")
+
+        self.ensure_initialized(progress_callback=progress_callback)
+        orig_lat, orig_lon, orig_name = self.resolve_airport_coords_by_icao(target_u)
+        if orig_lat is None or orig_lon is None:
+            raise ValueError(f"Airport ICAO '{target_u}' could not be found.")
+
+        fd_prev = dict(self.current_flight_data) if isinstance(self.current_flight_data, dict) else None
+        if not fd_prev:
+            ac_icao, ac_name, ac_reg, ac_al, ac_ws = self._resolve_manual_flight_aircraft_defaults()
+            live_st = self.detect_live_msfs_parked_stand(
+                target_u, default_lat=orig_lat, default_lon=orig_lon, aircraft_wingspan=ac_ws
+            )
+            synthetic_ofp = {
+                "origin": {
+                    "icao_code": target_u,
+                    "name": orig_name or target_u,
+                    "pos_lat": str(orig_lat),
+                    "pos_long": str(orig_lon),
+                    "plan_rwy": "",
+                },
+                "destination": {
+                    "icao_code": "",
+                    "name": "",
+                    "pos_lat": "",
+                    "pos_long": "",
+                    "plan_rwy": "",
+                },
+                "params": {
+                    "request_id": f"LIVE_MSFS_{target_u}_",
+                    "time_generated": str(int(time.time())),
+                },
+                "general": {
+                    "icao_airline": ac_al,
+                    "airline": ac_al,
+                    "flight_number": "",
+                },
+                "atc": {
+                    "callsign": ac_al if (ac_al and ac_al != ac_reg) else "",
+                },
+                "aircraft": {
+                    "icaocode": ac_icao,
+                    "base_type": ac_icao,
+                    "name": ac_name,
+                    "reg": ac_reg,
+                    "engines": "",
+                    "wingspan": ac_ws,
+                },
+            }
+            self.pending_simbrief_mismatch = None
+            res_init = self.get_flight_data(
+                username="",
+                _mock_data=synthetic_ofp,
+                turnaround_keep_gate=bool(live_st),
+                progress_callback=progress_callback,
+            )
+            self._dismiss_live_mismatch_after_manual_dep(target_u, "")
+            return self.current_flight_data or res_init
+
+        prev_arr = dict(fd_prev["arrival"]) if isinstance(fd_prev.get("arrival"), dict) else None
+        prev_arr_vacated = dict(self.taxi_router.arr_vacated_runway)
+        prev_locked_exit = dict(self.taxi_router.locked_arrival_exit)
+        dest_u = str((prev_arr or {}).get("icao") or "").strip().upper()
+        dest_name = str((prev_arr or {}).get("name") or dest_u)
+        dest_lat = (prev_arr or {}).get("lat")
+        dest_lon = (prev_arr or {}).get("lon")
+        dest_rwy = str((prev_arr or {}).get("selected_runway") or "")
+
+        orig_ofp_id = str(fd_prev.get("ofp_id") or "")
+        sb_alts = list(fd_prev.get("simbrief_alternates") or [])
+        sb_alt = str(fd_prev.get("simbrief_alternate") or "")
+        sb_sched_dep = str(fd_prev.get("simbrief_scheduled_departure") or "")
+        sb_sched_dep_rwy = str(fd_prev.get("simbrief_scheduled_dep_rwy") or "")
+        sb_sched_arr = str(fd_prev.get("simbrief_scheduled_arrival") or "")
+        sb_sched_rwy = str(fd_prev.get("simbrief_scheduled_arr_rwy") or "")
+
+        plan_rwy = ""
+        if sb_sched_dep and target_u == sb_sched_dep.upper() and sb_sched_dep_rwy:
+            plan_rwy = sb_sched_dep_rwy
+
+        raw_al_disp = str(fd_prev.get("airline") or "").strip()
+        al_code = raw_al_disp.split("-")[0].strip().upper() if "-" in raw_al_disp else raw_al_disp.upper()
+        if al_code in ("GA", "BIZ", "MIL", "CAR", "PAX"):
+            icao_al_field = ""
+        else:
+            icao_al_field = al_code
+
+        ac_type = str(fd_prev.get("aircraft_type") or "A320").strip().upper()
+        ac_name = str(fd_prev.get("aircraft") or ac_type).strip()
+        ac_eng = str(fd_prev.get("aircraft_engines") or "").strip()
+        ac_reg = str(fd_prev.get("registration") or "").strip().upper()
+        ac_ws = float(fd_prev.get("aircraft_wingspan") or 36.0)
+        cs_str = str(fd_prev.get("callsign") or "").strip().upper()
+
+        weights_blk = {}
+        if fd_prev.get("is_cargo_auto", False):
+            weights_blk = {"pax_count": "0", "cargo": "15000"}
+
+        live_st = self.detect_live_msfs_parked_stand(
+            target_u, default_lat=orig_lat, default_lon=orig_lon, aircraft_wingspan=ac_ws
+        )
+
+        synthetic_ofp = {
+            "origin": {
+                "icao_code": target_u,
+                "name": orig_name or target_u,
+                "pos_lat": str(orig_lat),
+                "pos_long": str(orig_lon),
+                "plan_rwy": plan_rwy,
+            },
+            "destination": {
+                "icao_code": dest_u,
+                "name": dest_name,
+                "pos_lat": str(dest_lat) if dest_lat is not None else "",
+                "pos_long": str(dest_lon) if dest_lon is not None else "",
+                "plan_rwy": dest_rwy,
+            },
+            "params": {
+                "request_id": f"MANUAL_DEP_{orig_ofp_id or 'FLIGHT'}",
+                "time_generated": str(int(time.time())),
+            },
+            "general": {
+                "icao_airline": icao_al_field,
+                "airline": icao_al_field,
+                "flight_number": "",
+            },
+            "atc": {
+                "callsign": cs_str,
+            },
+            "aircraft": {
+                "icaocode": ac_type,
+                "base_type": ac_type,
+                "name": ac_name,
+                "reg": ac_reg,
+                "engines": ac_eng,
+                "wingspan": ac_ws,
+            },
+            "weights": weights_blk,
+        }
+        self.pending_simbrief_mismatch = None
+        res_fd = self.get_flight_data(
+            username="",
+            _mock_data=synthetic_ofp,
+            turnaround_keep_gate=bool(live_st),
+            progress_callback=progress_callback,
+            _preserve_arrival=(prev_arr, prev_arr_vacated, prev_locked_exit),
+        )
+        if isinstance(self.current_flight_data, dict):
+            if orig_ofp_id and not orig_ofp_id.startswith("LIVE_MSFS_"):
+                self.current_flight_data["ofp_id"] = orig_ofp_id
+            else:
+                self.current_flight_data["ofp_id"] = f"LIVE_MSFS_{target_u}_{dest_u}"
+            if raw_al_disp and not self.current_flight_data.get("airline"):
+                self.current_flight_data["airline"] = raw_al_disp
+            self.current_flight_data["simbrief_alternates"] = sb_alts
+            self.current_flight_data["simbrief_alternate"] = sb_alt
+            self.current_flight_data["simbrief_scheduled_departure"] = sb_sched_dep
+            self.current_flight_data["simbrief_scheduled_dep_rwy"] = sb_sched_dep_rwy
+            self.current_flight_data["simbrief_scheduled_arrival"] = sb_sched_arr
+            self.current_flight_data["simbrief_scheduled_arr_rwy"] = sb_sched_rwy
+            self.taxi_router.arr_vacated_runway.update(prev_arr_vacated)
+            self.taxi_router.locked_arrival_exit.update(prev_locked_exit)
+            self._dismiss_live_mismatch_after_manual_dep(target_u, dest_u)
+            self._save_session_state()
+        return self.current_flight_data or res_fd
+
+    def _dismiss_live_mismatch_after_manual_dep(self, dep_u, arr_u):
+        try:
+            sc = getattr(self, "simconnect_manager", None)
+            if not sc or not sc.connected or sc.user_lat is None or sc.user_lon is None:
+                return
+            live_apt = self.detect_live_msfs_airport(float(sc.user_lat), float(sc.user_lon))
+            if not live_apt or not live_apt.get("icao"):
+                return
+            live_ic = str(live_apt["icao"]).strip().upper()
+            if live_ic and live_ic != dep_u:
+                ac_prof = self.get_live_msfs_aircraft_profile()
+                cur_id = str((self.current_flight_data or {}).get("ofp_id") or "")
+                m_key = f"{cur_id}|{dep_u}|{arr_u}|{live_ic}|{ac_prof.get('icao') or ''}"
+                self.dismiss_simbrief_msfs_mismatch(m_key)
+                self._mismatch_check_memo = None
+                self.pending_simbrief_mismatch = None
+        except Exception:
+            pass
+
     def change_arrival_airport(self, new_arr_icao, progress_callback=None):
         """
         Manually sets or changes the Arrival Airport (e.g. VFR / MCDU direct flight without SimBrief,
@@ -9867,12 +11924,7 @@ class GateFinderBackend:
                 if live_apt and live_apt.get("icao"):
                     orig_icao = str(live_apt["icao"]).strip().upper()
 
-            ac_prof = self.get_live_msfs_aircraft_profile()
-            ac_icao = ac_prof.get("icao") or "GA"
-            ac_name = ac_prof.get("name") or ac_icao
-            ac_reg = ac_prof.get("registration") or ""
-            ac_al = ac_prof.get("airline") or ""
-            ac_ws = ac_prof.get("wingspan") or 14.0
+            ac_icao, ac_name, ac_reg, ac_al, ac_ws = self._resolve_manual_flight_aircraft_defaults()
             orig_lat, orig_lon, orig_name = (
                 self.resolve_airport_coords_by_icao(orig_icao) if orig_icao else (None, None, "")
             )
@@ -9931,6 +11983,8 @@ class GateFinderBackend:
         orig_ofp_id = str(fd_prev.get("ofp_id") or "")
         sb_alts = list(fd_prev.get("simbrief_alternates") or [])
         sb_alt = str(fd_prev.get("simbrief_alternate") or "")
+        sb_sched_dep = str(fd_prev.get("simbrief_scheduled_departure") or "")
+        sb_sched_dep_rwy = str(fd_prev.get("simbrief_scheduled_dep_rwy") or "")
         sb_sched_arr = str(fd_prev.get("simbrief_scheduled_arrival") or "")
         sb_sched_rwy = str(fd_prev.get("simbrief_scheduled_arr_rwy") or "")
 
@@ -9958,7 +12012,7 @@ class GateFinderBackend:
         cs_str = str(fd_prev.get("callsign") or "").strip().upper()
 
         weights_blk = {}
-        if fd_prev.get("is_cargo_flight"):
+        if fd_prev.get("is_cargo_auto", False):
             weights_blk = {"pax_count": "0", "cargo": "15000"}
 
         synthetic_ofp = {
@@ -10009,19 +12063,102 @@ class GateFinderBackend:
                 self.current_flight_data["ofp_id"] = orig_ofp_id
             else:
                 self.current_flight_data["ofp_id"] = f"LIVE_MSFS_{orig_u}_{target_u}"
-            if raw_al_disp:
+            if raw_al_disp and not self.current_flight_data.get("airline"):
                 self.current_flight_data["airline"] = raw_al_disp
-            self.current_flight_data["is_ga_flight"] = bool(fd_prev.get("is_ga_flight"))
-            self.current_flight_data["ga_category"] = str(fd_prev.get("ga_category") or "")
-            self.current_flight_data["is_cargo_flight"] = bool(fd_prev.get("is_cargo_flight"))
-            self.current_flight_data["is_military_flight"] = bool(fd_prev.get("is_military_flight"))
             self.current_flight_data["simbrief_alternates"] = sb_alts
             self.current_flight_data["simbrief_alternate"] = sb_alt
+            self.current_flight_data["simbrief_scheduled_departure"] = sb_sched_dep
+            self.current_flight_data["simbrief_scheduled_dep_rwy"] = sb_sched_dep_rwy
             self.current_flight_data["simbrief_scheduled_arrival"] = sb_sched_arr
             self.current_flight_data["simbrief_scheduled_arr_rwy"] = sb_sched_rwy
             self.taxi_router.dep_runway_entered.update(prev_dep_entered)
             self._save_session_state()
         return self.current_flight_data or res_fd
+
+    def recompute_active_flight_for_cargo_settings(self, progress_callback=None):
+        """
+        Re-evaluates the currently loaded flight immediately when `force_cargo_mode`
+        or `cargo_va_prefixes` changes in Settings, without requiring a manual SimBrief
+        re-import or network round-trip.
+        """
+        fd_prev = dict(self.current_flight_data) if isinstance(self.current_flight_data, dict) else None
+        if not fd_prev:
+            return None
+
+        orig_ofp_id = str(fd_prev.get("ofp_id") or "")
+        raw_ofp = getattr(self, "_last_ofp_raw_data", None)
+        if isinstance(raw_ofp, dict) and orig_ofp_id and not orig_ofp_id.startswith("LIVE_MSFS_"):
+            try:
+                import copy
+                ofp_clone = copy.deepcopy(raw_ofp)
+            except Exception:
+                ofp_clone = raw_ofp
+            return self.get_flight_data(
+                username="",
+                _mock_data=ofp_clone,
+                turnaround_keep_gate=False,
+                progress_callback=progress_callback,
+            )
+
+        dep = fd_prev.get("departure") or {}
+        arr = fd_prev.get("arrival") or {}
+        orig_u = str(dep.get("icao") or "").strip().upper()
+        dest_u = str(arr.get("icao") or "").strip().upper()
+        if not orig_u and not dest_u:
+            return fd_prev
+
+        raw_al_disp = str(fd_prev.get("airline") or "").strip()
+        al_code = raw_al_disp.split("-")[0].strip().upper() if "-" in raw_al_disp else raw_al_disp.upper()
+        icao_al_field = "" if al_code in ("GA", "BIZ", "MIL", "CAR", "PAX") else al_code
+        ac_type = str(fd_prev.get("aircraft_type") or "A320").strip().upper()
+        ac_name = str(fd_prev.get("aircraft") or ac_type).strip()
+        ac_eng = str(fd_prev.get("aircraft_engines") or "").strip()
+        ac_reg = str(fd_prev.get("registration") or "").strip().upper()
+        ac_ws = float(fd_prev.get("aircraft_wingspan") or 36.0)
+        cs_str = str(fd_prev.get("callsign") or "").strip().upper()
+        weights_blk = {"pax_count": "0", "cargo": "15000"} if fd_prev.get("is_cargo_auto", False) else {}
+
+        synthetic_ofp = {
+            "origin": {
+                "icao_code": orig_u,
+                "name": str(dep.get("name") or orig_u),
+                "pos_lat": str(dep.get("lat")) if dep.get("lat") is not None else "",
+                "pos_long": str(dep.get("lon")) if dep.get("lon") is not None else "",
+                "plan_rwy": str(dep.get("selected_runway") or ""),
+            },
+            "destination": {
+                "icao_code": dest_u,
+                "name": str(arr.get("name") or dest_u),
+                "pos_lat": str(arr.get("lat")) if arr.get("lat") is not None else "",
+                "pos_long": str(arr.get("lon")) if arr.get("lon") is not None else "",
+                "plan_rwy": str(arr.get("selected_runway") or ""),
+            },
+            "params": {
+                "request_id": orig_ofp_id or f"LIVE_MSFS_{orig_u}_{dest_u}",
+                "time_generated": str(int(time.time())),
+            },
+            "general": {
+                "icao_airline": icao_al_field,
+                "airline": icao_al_field,
+                "flight_number": "",
+            },
+            "atc": {"callsign": cs_str},
+            "aircraft": {
+                "icaocode": ac_type,
+                "base_type": ac_type,
+                "name": ac_name,
+                "reg": ac_reg,
+                "engines": ac_eng,
+                "wingspan": ac_ws,
+            },
+            "weights": weights_blk,
+        }
+        return self.get_flight_data(
+            username="",
+            _mock_data=synthetic_ofp,
+            turnaround_keep_gate=False,
+            progress_callback=progress_callback,
+        )
 
     def get_candidate_departure_stand(
         self,
@@ -10111,10 +12248,12 @@ class GateFinderBackend:
                 st_type,
                 bool((g_meta or {}).get("is_military")),
             )
-            st_cargo = bool(
-                (g_meta or {}).get("is_cargo")
-                if (g_meta and "is_cargo" in g_meta)
-                else is_cargo_ramp_gate(cand_dict["gate"], st_term, st_type)
+            st_cargo = is_cargo_ramp_gate(
+                cand_dict["gate"],
+                st_term,
+                st_type,
+                is_cargo=bool((g_meta or {}).get("is_cargo", False)),
+                airlines=(g_meta or {}).get("airlines"),
             )
             if is_military_flight is not None:
                 if is_military_flight and (st_jw or not (st_mil or st_cargo or not st_jw)):
@@ -10125,7 +12264,9 @@ class GateFinderBackend:
                 if (not is_military_flight) and st_mil:
                     return False
             if is_cargo_flight is not None:
-                if is_cargo_flight and not st_cargo:
+                # Allow turnaround on explicit cargo stands OR non-jetway non-military remote fallback stands;
+                # reject passenger jetway gates when in Cargo Mode.
+                if is_cargo_flight and not st_cargo and (st_jw or st_mil):
                     return False
                 if (not is_cargo_flight) and (not is_military_flight) and st_cargo:
                     return False
@@ -10221,6 +12362,7 @@ class GateFinderBackend:
                 arr.get("icao"),
                 self.current_flight_data.get("aircraft"),
                 self.current_flight_data.get("airline"),
+                bool(self.current_flight_data.get("is_cargo_flight")),
                 dep.get("gate"),
                 dep.get("gate_source"),
                 dep.get("lat"),
@@ -10294,6 +12436,7 @@ class GateFinderBackend:
                     "destination": arr.get("icao"),
                     "aircraft": self.current_flight_data.get("aircraft"),
                     "airline": self.current_flight_data.get("airline"),
+                    "is_cargo_flight": bool(self.current_flight_data.get("is_cargo_flight")),
                     "dep_gate": dep.get("gate"),
                     "dep_gate_source": dep.get("gate_source"),
                     "dep_selected_runway": dep.get("selected_runway"),
@@ -10316,7 +12459,7 @@ class GateFinderBackend:
         except Exception:
             pass
 
-    def _restore_session_state_if_matching(self, origin, destination, dep_data, arr_data, ofp_id=None, skip_dep_gate=False):
+    def _restore_session_state_if_matching(self, origin, destination, dep_data, arr_data, ofp_id=None, skip_dep_gate=False, is_cargo_flight=None):
         try:
             p = self._get_session_state_path()
             if not os.path.exists(p):
@@ -10331,6 +12474,12 @@ class GateFinderBackend:
             if saved.get("origin") != origin or saved.get("destination") != destination:
                 return
             if ofp_id and saved.get("ofp_id") and str(saved.get("ofp_id")) != str(ofp_id):
+                return
+            if (
+                is_cargo_flight is not None
+                and saved.get("is_cargo_flight") is not None
+                and bool(saved.get("is_cargo_flight")) != bool(is_cargo_flight)
+            ):
                 return
 
             sc = getattr(self, "simconnect_manager", None)
@@ -10418,6 +12567,131 @@ class GateFinderBackend:
         except Exception:
             pass
 
+    @staticmethod
+    def _clean_stand_display_tok(raw_val):
+        s = str(raw_val or "").strip()
+        if not s:
+            return ""
+        s = re.sub(r'^(?:GATE|STAND|PARKING|RAMP|DOCK|SPOT|BAY)[\s_\-]+', '', s, flags=re.IGNORECASE).strip()
+        s = re.sub(r'[\s_\-]+NONE$', '', s, flags=re.IGNORECASE).strip()
+        s = re.sub(r'^([A-Za-z]{1,2})\s+(\d+[A-Za-z]*)$', r'\1\2', s)
+        s = re.sub(r'^(\d+)\s+([A-Za-z]+)$', r'\1\2', s)
+        return s.upper()
+
+    def _compute_stand_display_fields(self, icao, gate_val, g_meta=None, lat=None, lon=None):
+        g_raw_in = str(gate_val or "").strip()
+        if not g_raw_in or g_raw_in in ("N/A", "No Gate Found", "No Suitable Stand", "MIL RAMP", "CARGO RAMP", "GA RAMP"):
+            return {"gate_display": g_raw_in, "msfs_stand": "", "gsx_alias": "", "gate_alias": ""}
+
+        icao_u = str(icao or "").strip().upper()
+        meta = dict(g_meta) if isinstance(g_meta, dict) else {}
+        if not meta and icao_u:
+            try:
+                _, _, found_meta = self.resolve_stand_in_airport_db(
+                    icao_u, g_raw_in, fallback_lat=lat, fallback_lon=lon
+                )
+                if isinstance(found_meta, dict):
+                    g_tok_in = clean_gate_token(g_raw_in)
+                    f_tok = clean_gate_token(found_meta.get("name", ""))
+                    r_tok = clean_gate_token(found_meta.get("raw_name", ""))
+                    m_tok = clean_gate_token(found_meta.get("msfs_stand", ""))
+                    o_tok = clean_gate_token(found_meta.get("osm_ref", ""))
+                    a_tok = clean_gate_token(found_meta.get("gsx_alias") or found_meta.get("gate_alias") or "")
+                    tok_ok = bool(g_tok_in and (
+                        gate_tokens_match(g_tok_in, f_tok)
+                        or (r_tok and gate_tokens_match(g_tok_in, r_tok))
+                        or (m_tok and gate_tokens_match(g_tok_in, m_tok))
+                        or (o_tok and gate_tokens_match(g_tok_in, o_tok))
+                        or (a_tok and gate_tokens_match(g_tok_in, a_tok))
+                    ))
+                    dist_ok = True
+                    if lat is not None and lon is not None and found_meta.get("lat") is not None and found_meta.get("lon") is not None:
+                        dist_ok = (haversine(float(lat), float(lon), float(found_meta["lat"]), float(found_meta["lon"])) <= 25.0)
+                    if tok_ok or dist_ok:
+                        meta = dict(found_meta)
+            except Exception:
+                pass
+
+        eff_lat = lat if lat is not None else meta.get("lat")
+        eff_lon = lon if lon is not None else meta.get("lon")
+        has_jw = bool(meta.get("has_jetway", False))
+        g_name_clean = self._clean_stand_display_tok(meta.get("name") or g_raw_in)
+        raw_is_exact = bool(meta.get("msfs_exact", True)) if (meta.get("msfs_stand") or meta.get("raw_name")) else False
+        msfs_cand = self._clean_stand_display_tok(meta.get("msfs_stand") or meta.get("raw_name") or meta.get("bgl_name") or "") if raw_is_exact else ""
+        explicit_alias_raw = str(meta.get("gsx_alias") or meta.get("gate_alias") or "").strip()
+
+        # Universal BGL-first resolution: cross-check active MSFS BGL TAXI_PARKING by section name & GPS (<= 25m)
+        if icao_u and (not msfs_cand or (eff_lat is not None and eff_lon is not None and not raw_is_exact)):
+            bgl_rec = self._resolve_bgl_parking_stand(
+                icao_u,
+                section_raw_name=msfs_cand or g_name_clean,
+                lat=eff_lat,
+                lon=eff_lon,
+                max_dist_m=25.0,
+                is_third_party_gsx_ini=bool(icao_u in self.data),
+            )
+            if bgl_rec and bgl_rec.get("msfs_stand"):
+                msfs_cand = bgl_rec["msfs_stand"]
+
+        if msfs_cand in ("NONE", "ANY", "N/A"):
+            msfs_cand = ""
+
+        # Ignore redundant BGL prefix-as-suffix duplicates like P8P vs P8
+        if msfs_cand and g_name_clean:
+            m_dup = re.match(r'^([A-Z]+)\d+\1$', msfs_cand)
+            if m_dup and msfs_cand[:-len(m_dup.group(1))] == g_name_clean:
+                msfs_cand = g_name_clean
+
+        primary = msfs_cand or g_name_clean or g_raw_in
+
+        gsx_alias = ""
+        if explicit_alias_raw:
+            pref_g = bool(has_jw or re.match(r'^(?:GATE\b|[A-Z]{1,2}\d+)', explicit_alias_raw, flags=re.IGNORECASE))
+            gsx_alias = _format_gsx_alias_label(explicit_alias_raw, msfs_stand=primary, prefer_gate_prefix=pref_g)
+        if not gsx_alias and msfs_cand and g_name_clean:
+            t_p = clean_gate_token(primary)
+            t_g = clean_gate_token(g_name_clean)
+            if (
+                t_p and t_g and t_p != t_g
+                and not (g_name_clean.startswith("GA ") and clean_gate_token(g_name_clean[3:]) == t_p)
+            ):
+                pref_g = bool(has_jw or re.match(r'^[A-Z]{1,2}\d+', g_name_clean))
+                gsx_alias = _format_gsx_alias_label(g_name_clean, msfs_stand=primary, prefer_gate_prefix=pref_g)
+
+        gate_display = f"{primary} ({gsx_alias})" if gsx_alias else primary
+        return {
+            "gate_display": gate_display,
+            "msfs_stand": primary,
+            "gsx_alias": gsx_alias,
+            "gate_alias": gsx_alias,
+        }
+
+    def _apply_stand_display_fields(self, apt_dict, g_meta=None):
+        if not isinstance(apt_dict, dict):
+            return
+        fields = self._compute_stand_display_fields(
+            apt_dict.get("icao"),
+            apt_dict.get("gate"),
+            g_meta=g_meta,
+            lat=apt_dict.get("lat"),
+            lon=apt_dict.get("lon"),
+        )
+        apt_dict["gate_display"] = fields["gate_display"]
+        apt_dict["msfs_stand"] = fields["msfs_stand"]
+        apt_dict["gsx_alias"] = fields["gsx_alias"]
+        apt_dict["gate_alias"] = fields["gate_alias"]
+        # Ensure ATC taxi clearance badge displays the exact unified BGL-first stand label
+        tr = apt_dict.get("taxi_route")
+        g_disp = fields["gate_display"]
+        if isinstance(tr, dict) and tr.get("clearance_text") and g_disp:
+            ct = str(tr["clearance_text"])
+            tr["clearance_text"] = re.sub(
+                r'(?:^|(?<=->\s)|(?<=➔\s))Stand\s+[^-➔]+?(?=\s*(?:->|➔|$))',
+                f'Stand {g_disp}',
+                ct,
+                count=1,
+            )
+
     def resolve_stand_in_airport_db(self, icao, raw_gate, fallback_lat=None, fallback_lon=None):
         """
         Matches a raw gate string from BeyondATC, SayIntentions, or manual input
@@ -10452,12 +12726,16 @@ class GateFinderBackend:
                 for g in al_list:
                     g_tok = clean_gate_token(g.get("name", ""))
                     r_tok = clean_gate_token(g.get("raw_name", ""))
+                    m_tok = clean_gate_token(g.get("msfs_stand", ""))
+                    a_tok = clean_gate_token(g.get("gsx_alias") or g.get("gate_alias") or "")
                     o_tok = clean_gate_token(g.get("osm_ref", ""))
                     if g_tok and (
                         gate_tokens_match(g_tok, target_tok)
                         or (r_tok and gate_tokens_match(r_tok, target_tok))
+                        or (m_tok and gate_tokens_match(m_tok, target_tok))
+                        or (a_tok and gate_tokens_match(a_tok, target_tok))
                         or (o_tok and gate_tokens_match(o_tok, target_tok))
-                        or (swapped_tok and (g_tok == swapped_tok or r_tok == swapped_tok or o_tok == swapped_tok))
+                        or (swapped_tok and (g_tok == swapped_tok or r_tok == swapped_tok or m_tok == swapped_tok or o_tok == swapped_tok))
                     ):
                         coords = (g["lat"], g["lon"]) if (g.get("lat") is not None and g.get("lon") is not None) else None
                         return g["name"], coords, g
@@ -10534,10 +12812,19 @@ class GateFinderBackend:
             best_prox_coords = None
             best_prox_meta = None
             best_prox_dist = 35.0
-            for db in (coherent_map.get(icao_u), self.data.get(icao_u), self.builtin_data.get(icao_u)):
-                if not db:
-                    continue
+            primary_prox_dbs = [d for d in (coherent_map.get(icao_u), self.data.get(icao_u)) if d]
+            for db in primary_prox_dbs:
                 for al_list in db.values():
+                    for g in al_list:
+                        if g.get("lat") is not None and g.get("lon") is not None:
+                            d = haversine(float(fallback_lat), float(fallback_lon), float(g["lat"]), float(g["lon"]))
+                            if d < best_prox_dist:
+                                best_prox_dist = d
+                                best_prox_name = g["name"]
+                                best_prox_coords = (g["lat"], g["lon"])
+                                best_prox_meta = g
+            if (best_prox_name is None or best_prox_dist > 25.0) and self.builtin_data.get(icao_u):
+                for al_list in self.builtin_data[icao_u].values():
                     for g in al_list:
                         if g.get("lat") is not None and g.get("lon") is not None:
                             d = haversine(float(fallback_lat), float(fallback_lon), float(g["lat"]), float(g["lon"]))
@@ -10660,6 +12947,12 @@ class GateFinderBackend:
         if not apt:
             return
 
+        prev_gate_u = str(apt.get("gate") or "").strip().upper()
+        new_gate_u = str(gate_id or "").strip().upper()
+        src_name_u = str(getattr(source, "name", source) or "").strip().upper()
+        if prev_gate_u and prev_gate_u != new_gate_u and src_name_u == "USER_MANUAL":
+            apt["atc_taxi_path"] = None
+
         apt["gate"] = gate_id
         if source is not None:
             apt["gate_source"] = source.value if hasattr(source, "value") else str(source)
@@ -10702,7 +12995,8 @@ class GateFinderBackend:
                 runway_id=apt.get("selected_runway"),
                 user_lat=u_lat, user_lon=u_lon, user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
                 gate_hdg=apt.get("heading"), no_pushback=apt.get("no_pushback", False),
-                atc_taxi_via=apt.get("atc_taxi_via")
+                atc_taxi_via=apt.get("atc_taxi_via"),
+                atc_taxi_path=None if apt.get("custom_taxi_mode") else apt.get("atc_taxi_path")
             )
             apt["taxi_route"] = t_route
             if t_route and t_route.get("runway_id"):
@@ -10719,41 +13013,56 @@ class GateFinderBackend:
         apt = self.current_flight_data.get(phase)
         if not apt:
             return None
-        if manual:
-            apt["atc_taxi_via"] = None
-            apt["custom_taxi_mode"] = False
-            if phase == "departure":
-                self.taxi_router.dep_runway_entered.pop(apt.get("icao", ""), None)
-        if manual and hasattr(self, "interop_hub") and self.interop_hub:
-            self.interop_hub.on_user_runway_selected(phase, rwy_id)
-        apt["selected_runway"] = rwy_id
-        if apt.get("chart_data") and apt.get("gate") and apt.get("lat") is not None:
-            u_lat = self.simconnect_manager.user_lat if hasattr(self, "simconnect_manager") else None
-            u_lon = self.simconnect_manager.user_lon if hasattr(self, "simconnect_manager") else None
-            u_hdg = self.simconnect_manager.user_hdg if hasattr(self, "simconnect_manager") else None
-            u_gs = self.simconnect_manager.user_gs if hasattr(self, "simconnect_manager") else None
-            u_og = self.simconnect_manager.user_on_ground if hasattr(self, "simconnect_manager") else None
-            t_route = self.taxi_router.compute_taxi_route(
-                apt["chart_data"], phase, apt["lat"], apt["lon"], apt["gate"],
-                runway_id=rwy_id, user_lat=u_lat, user_lon=u_lon,
-                user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
-                gate_hdg=apt.get("heading"), no_pushback=apt.get("no_pushback", False),
-                atc_taxi_via=apt.get("atc_taxi_via")
-            )
-            apt["taxi_route"] = t_route
-            if t_route:
-                apt["selected_runway"] = t_route.get("runway_id", rwy_id)
+        route_lock = getattr(self, "_route_calc_lock", None)
+        if route_lock is None:
+            self._route_calc_lock = threading.RLock()
+            route_lock = self._route_calc_lock
+        with route_lock:
+            if manual:
+                if apt.get("custom_taxi_mode"):
+                    # Preserve user's manual taxiway picks when changing runways manually
+                    apt["atc_taxi_path"] = None
+                else:
+                    apt["atc_taxi_via"] = None
+                    apt["atc_taxi_path"] = None
+                    apt["custom_taxi_mode"] = False
+                if phase == "departure":
+                    self.taxi_router.dep_runway_entered.pop(apt.get("icao", ""), None)
+                    self._last_dep_route_key = None
+                else:
+                    self._last_arr_route_key = None
+            if manual and hasattr(self, "interop_hub") and self.interop_hub:
+                self.interop_hub.on_user_runway_selected(phase, rwy_id)
+            apt["selected_runway"] = rwy_id
+            if apt.get("chart_data") and apt.get("gate") and apt.get("lat") is not None:
+                u_lat = self.simconnect_manager.user_lat if hasattr(self, "simconnect_manager") else None
+                u_lon = self.simconnect_manager.user_lon if hasattr(self, "simconnect_manager") else None
+                u_hdg = self.simconnect_manager.user_hdg if hasattr(self, "simconnect_manager") else None
+                u_gs = self.simconnect_manager.user_gs if hasattr(self, "simconnect_manager") else None
+                u_og = self.simconnect_manager.user_on_ground if hasattr(self, "simconnect_manager") else None
+                t_route = self.taxi_router.compute_taxi_route(
+                    apt["chart_data"], phase, apt["lat"], apt["lon"], apt["gate"],
+                    runway_id=rwy_id, user_lat=u_lat, user_lon=u_lon,
+                    user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
+                    gate_hdg=apt.get("heading"), no_pushback=apt.get("no_pushback", False),
+                    atc_taxi_via=apt.get("atc_taxi_via"),
+                    atc_taxi_path=None if apt.get("custom_taxi_mode") else apt.get("atc_taxi_path")
+                )
+                apt["taxi_route"] = t_route
+                if t_route:
+                    apt["selected_runway"] = t_route.get("runway_id", rwy_id)
         self._save_session_state()
         return apt.get("taxi_route")
 
-    def set_custom_taxi_via(self, phase, action=None, toggle_twy=None, remove_twy=None, via_list=None):
+    def set_custom_taxi_via(self, phase, action=None, toggle_twy=None, remove_twy=None, via_list=None, remove_idx=None):
         """
         Interactive Taxiway Route Builder:
           - action='auto': resets to automatic A* routing (custom_taxi_mode=False, atc_taxi_via=None)
           - action='clear': clears the taxi route so the pilot can click taxiway badges from scratch (custom_taxi_mode=True, atc_taxi_via=[])
-          - toggle_twy='W2': when clicking a taxiway badge on the Lido map (starts fresh custom route on 1st click, then appends/toggles)
-          - remove_twy='W2': when clicking a taxiway pill in the ATC TAXI CLEARANCE sidebar to remove it from the route
-          - via_list=['W2', 'LJS']: sets an explicit custom taxiway list
+          - via_list=['A', 'B', 'A']: sets the exact user-ordered custom taxiway list (no pruning, no re-sorting, repeats allowed)
+          - remove_idx=1: removes the pick at 0-based index 1 from the custom route
+          - toggle_twy='W2': appends to the pick list (allowing repeated taxiways like A, B, A); if it matches the most recently added pick, pops only that last entry
+          - remove_twy='W2': legacy fallback removing the last occurrence of 'W2' from the route
         """
         if not self.current_flight_data or phase not in ("departure", "arrival"):
             return None
@@ -10761,71 +13070,84 @@ class GateFinderBackend:
         if not apt:
             return None
 
-        act = str(action or "").strip().lower()
-        if act == "auto":
-            apt["custom_taxi_mode"] = False
-            apt["atc_taxi_via"] = None
-        elif act == "clear":
-            apt["custom_taxi_mode"] = True
-            apt["atc_taxi_via"] = []
-        elif via_list is not None:
-            apt["custom_taxi_mode"] = True
-            apt["atc_taxi_via"] = [str(x).strip().upper() for x in via_list if str(x).strip()]
-        elif remove_twy:
-            twy_u = str(remove_twy).strip().upper()
-            twy_norm = re.sub(r'[\s_\-]+', '', twy_u)
-            if apt.get("custom_taxi_mode") and isinstance(apt.get("atc_taxi_via"), list):
-                cur_list = list(apt["atc_taxi_via"])
-            else:
-                cur_list = list((apt.get("taxi_route") or {}).get("taxiway_sequence") or apt.get("atc_taxi_via") or [])
-            apt["custom_taxi_mode"] = True
-            apt["atc_taxi_via"] = [t for t in cur_list if re.sub(r'[\s_\-]+', '', str(t).upper()) != twy_norm]
-        elif toggle_twy:
-            twy_u = str(toggle_twy).strip().upper()
-            twy_norm = re.sub(r'[\s_\-]+', '', twy_u)
-            if not apt.get("custom_taxi_mode") or not isinstance(apt.get("atc_taxi_via"), list):
+        route_lock = getattr(self, "_route_calc_lock", None)
+        if route_lock is None:
+            self._route_calc_lock = threading.RLock()
+            route_lock = self._route_calc_lock
+
+        with route_lock:
+            act = str(action or "").strip().lower()
+            if act == "auto":
+                apt["custom_taxi_mode"] = False
+                apt["atc_taxi_via"] = None
+            elif act == "clear":
                 apt["custom_taxi_mode"] = True
-                apt["atc_taxi_via"] = [twy_u]
-            else:
-                cur_list = list(apt["atc_taxi_via"])
-                existing_norms = [re.sub(r'[\s_\-]+', '', str(t).upper()) for t in cur_list]
-                if twy_norm in existing_norms:
-                    apt["atc_taxi_via"] = [t for t in cur_list if re.sub(r'[\s_\-]+', '', str(t).upper()) != twy_norm]
+                apt["atc_taxi_via"] = []
+            elif via_list is not None:
+                apt["custom_taxi_mode"] = True
+                apt["atc_taxi_via"] = [str(x).strip().upper() for x in via_list if str(x).strip()]
+            elif remove_idx is not None:
+                try:
+                    idx_rm = int(remove_idx)
+                except (TypeError, ValueError):
+                    idx_rm = -1
+                if apt.get("custom_taxi_mode") and isinstance(apt.get("atc_taxi_via"), list):
+                    cur_list = list(apt["atc_taxi_via"])
                 else:
-                    if apt.get("chart_data") and apt.get("lat") is not None:
-                        u_lat = self.simconnect_manager.user_lat if hasattr(self, "simconnect_manager") else None
-                        u_lon = self.simconnect_manager.user_lon if hasattr(self, "simconnect_manager") else None
-                        u_og = self.simconnect_manager.user_on_ground if hasattr(self, "simconnect_manager") else None
-                        apt["atc_taxi_via"] = self.taxi_router.prune_conflicting_taxi_via(
-                            apt["chart_data"], phase, apt["lat"], apt["lon"],
-                            apt.get("selected_runway"), cur_list, twy_u,
-                            user_lat=u_lat, user_lon=u_lon, user_on_ground=u_og,
-                            gate_hdg=apt.get("heading"), no_pushback=apt.get("no_pushback", False)
-                        )
+                    cur_list = list((apt.get("taxi_route") or {}).get("taxiway_sequence") or apt.get("atc_taxi_via") or [])
+                apt["custom_taxi_mode"] = True
+                if 0 <= idx_rm < len(cur_list):
+                    cur_list.pop(idx_rm)
+                apt["atc_taxi_via"] = cur_list
+            elif remove_twy:
+                twy_u = str(remove_twy).strip().upper()
+                twy_norm = re.sub(r'[\s_\-]+', '', twy_u)
+                if apt.get("custom_taxi_mode") and isinstance(apt.get("atc_taxi_via"), list):
+                    cur_list = list(apt["atc_taxi_via"])
+                else:
+                    cur_list = list((apt.get("taxi_route") or {}).get("taxiway_sequence") or apt.get("atc_taxi_via") or [])
+                apt["custom_taxi_mode"] = True
+                for i_rm in range(len(cur_list) - 1, -1, -1):
+                    if re.sub(r'[\s_\-]+', '', str(cur_list[i_rm]).upper()) == twy_norm:
+                        cur_list.pop(i_rm)
+                        break
+                apt["atc_taxi_via"] = cur_list
+            elif toggle_twy:
+                twy_u = str(toggle_twy).strip().upper()
+                twy_norm = re.sub(r'[\s_\-]+', '', twy_u)
+                if not apt.get("custom_taxi_mode") or not isinstance(apt.get("atc_taxi_via"), list):
+                    apt["custom_taxi_mode"] = True
+                    apt["atc_taxi_via"] = [twy_u]
+                else:
+                    cur_list = list(apt["atc_taxi_via"])
+                    if cur_list and re.sub(r'[\s_\-]+', '', str(cur_list[-1]).upper()) == twy_norm:
+                        cur_list.pop()
                     else:
                         cur_list.append(twy_u)
-                        apt["atc_taxi_via"] = cur_list
+                    apt["atc_taxi_via"] = cur_list
 
-        if phase == "departure":
-            self.taxi_router.dep_runway_entered.pop(apt.get("icao", ""), None)
-            self._last_dep_route_key = None
-        else:
-            self._last_arr_route_key = None
+            apt["atc_taxi_path"] = None
+            if phase == "departure":
+                self.taxi_router.dep_runway_entered.pop(apt.get("icao", ""), None)
+                self._last_dep_route_key = None
+            else:
+                self._last_arr_route_key = None
 
-        if apt.get("chart_data") and apt.get("gate") and apt.get("lat") is not None:
-            u_lat = self.simconnect_manager.user_lat if hasattr(self, "simconnect_manager") else None
-            u_lon = self.simconnect_manager.user_lon if hasattr(self, "simconnect_manager") else None
-            u_hdg = self.simconnect_manager.user_hdg if hasattr(self, "simconnect_manager") else None
-            u_gs = self.simconnect_manager.user_gs if hasattr(self, "simconnect_manager") else None
-            u_og = self.simconnect_manager.user_on_ground if hasattr(self, "simconnect_manager") else None
-            t_route = self.taxi_router.compute_taxi_route(
-                apt["chart_data"], phase, apt["lat"], apt["lon"], apt["gate"],
-                runway_id=apt.get("selected_runway"), user_lat=u_lat, user_lon=u_lon,
-                user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
-                gate_hdg=apt.get("heading"), no_pushback=apt.get("no_pushback", False),
-                atc_taxi_via=apt.get("atc_taxi_via")
-            )
-            apt["taxi_route"] = t_route
+            if apt.get("chart_data") and apt.get("gate") and apt.get("lat") is not None:
+                u_lat = self.simconnect_manager.user_lat if hasattr(self, "simconnect_manager") else None
+                u_lon = self.simconnect_manager.user_lon if hasattr(self, "simconnect_manager") else None
+                u_hdg = self.simconnect_manager.user_hdg if hasattr(self, "simconnect_manager") else None
+                u_gs = self.simconnect_manager.user_gs if hasattr(self, "simconnect_manager") else None
+                u_og = self.simconnect_manager.user_on_ground if hasattr(self, "simconnect_manager") else None
+                t_route = self.taxi_router.compute_taxi_route(
+                    apt["chart_data"], phase, apt["lat"], apt["lon"], apt["gate"],
+                    runway_id=apt.get("selected_runway"), user_lat=u_lat, user_lon=u_lon,
+                    user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
+                    gate_hdg=apt.get("heading"), no_pushback=apt.get("no_pushback", False),
+                    atc_taxi_via=apt.get("atc_taxi_via"),
+                    atc_taxi_path=None
+                )
+                apt["taxi_route"] = t_route
         self._save_session_state()
         return apt.get("taxi_route")
 
@@ -10894,7 +13216,9 @@ class GateFinderBackend:
         candidate_stands = []
         seen_names = set()
         coherent_map = getattr(self, "coherent_airports", {}) or {}
-        for db in (coherent_map.get(arr_icao), self.data.get(arr_icao), self.builtin_data.get(arr_icao)):
+        primary_vat_dbs = [d for d in (coherent_map.get(arr_icao), self.data.get(arr_icao)) if d]
+        vat_dbs = primary_vat_dbs if primary_vat_dbs else ([self.builtin_data.get(arr_icao)] if self.builtin_data.get(arr_icao) else [])
+        for db in vat_dbs:
             if not db:
                 continue
             for al_code, al_list in db.items():
@@ -10929,6 +13253,9 @@ class GateFinderBackend:
                     "terminal": st.get("terminal") or "",
                     "wingspan": float(st.get("wingspan") or 36.0),
                     "has_jetway": bool(st.get("has_jetway", True)),
+                    "is_cargo": bool(st.get("is_cargo", False)),
+                    "is_ga": bool(st.get("is_ga", False)),
+                    "is_military": bool(st.get("is_military", False)),
                     "_als": {str(a).strip().upper() for a in (st.get("airlines") or []) if a}
                 })
 
@@ -10987,13 +13314,45 @@ class GateFinderBackend:
 
         is_ga_fl = bool(self.current_flight_data.get("is_ga_flight"))
         is_mil_fl = bool(self.current_flight_data.get("is_military_flight"))
+        is_cargo_fl = bool(
+            self.current_flight_data.get("is_cargo_flight")
+            or self.config.settings.get("force_cargo_mode", False)
+        )
+        custom_cargo_ops = parse_custom_cargo_prefixes(self.config.settings.get("cargo_va_prefixes", ""))
+        eff_cargo_ops = CARGO_AIRLINE_OPERATORS | custom_cargo_ops
+
+        def _is_vatsim_cargo_stand(g_item):
+            return is_cargo_ramp_gate(
+                g_item.get("name", ""),
+                g_item.get("terminal", ""),
+                g_item.get("type", ""),
+                is_cargo=bool(g_item.get("is_cargo", False)),
+                airlines=g_item.get("_als"),
+                extra_cargo_operators=custom_cargo_ops,
+            )
+
         viable = [
             g for g in free_stands
             if clean_gate_token(g["name"]) != cur_tok
             and float(g.get("wingspan") or 36.0) >= ac_ws
             and (is_ga_fl or not g.get("is_ga"))
             and (is_mil_fl or not g.get("is_military"))
+            and (is_cargo_fl or is_mil_fl or not _is_vatsim_cargo_stand(g))
         ]
+        if is_cargo_fl and viable:
+            cargo_only = [g for g in viable if _is_vatsim_cargo_stand(g) and not g.get("has_jetway", False)]
+            if not cargo_only:
+                cargo_only = [g for g in viable if _is_vatsim_cargo_stand(g)]
+            if not cargo_only:
+                cargo_only = [
+                    g for g in viable
+                    if not g.get("has_jetway", False)
+                    and not is_ga_ramp_gate(g.get("name", ""), g.get("terminal", ""), g.get("type", ""))
+                ]
+            if not cargo_only:
+                cargo_only = [g for g in viable if not g.get("has_jetway", False)]
+            if cargo_only:
+                viable = cargo_only
         if not viable:
             return None
 
@@ -11002,10 +13361,18 @@ class GateFinderBackend:
             als = g.get("_als") or set()
             if cur_al and cur_al in als:
                 sc_val += 500.0
+            if is_cargo_fl:
+                if _is_vatsim_cargo_stand(g):
+                    sc_val += 400.0
+                elif als & eff_cargo_ops:
+                    sc_val += 240.0
+                if is_ga_ramp_gate(g.get("name", ""), g.get("terminal", ""), g.get("type", "")) and not g.get("bgl_ramp_ga_large"):
+                    sc_val -= 150.0
+                sc_val += 180.0 if not bool(g.get("has_jetway", False)) else -350.0
             g_term = str(g.get("terminal") or "").strip().lower()
             if cur_term and g_term and cur_term == g_term:
                 sc_val += 250.0
-            if bool(g.get("has_jetway", True)) == cur_jw:
+            if not is_cargo_fl and bool(g.get("has_jetway", True)) == cur_jw:
                 sc_val += 80.0
             # Prefer a stand geographically close to the original terminal/apron
             try:
@@ -11079,6 +13446,32 @@ class GateFinderBackend:
                 fd["map_follow_refresh_hz"] = 10
             d_dep = float('inf')
             d_arr = float('inf')
+            if sc_conn:
+                prev_menu = getattr(self, "_msfs_live_bgl_last_in_menu", None)
+                if prev_menu is True and not in_menu:
+                    # User just left MSFS 2024 Main Menu -> clear retry cooldowns so streamed airport parkings fetch immediately
+                    self._msfs_live_bgl_retry_after.clear()
+                    self._msfs_live_bgl_retry_counts.clear()
+                self._msfs_live_bgl_last_in_menu = bool(in_menu)
+                if not in_menu:
+                    now_live_t = time.time()
+                    for _live_ph in ("departure", "arrival"):
+                        _live_apt = fd.get(_live_ph)
+                        if isinstance(_live_apt, dict) and _live_apt.get("icao"):
+                            _lic = str(_live_apt["icao"]).strip().upper()
+                            if (
+                                _lic
+                                and _lic not in getattr(self, "_msfs_live_bgl_queried_session", set())
+                                and _lic not in getattr(self, "_msfs_live_bgl_inflight", set())
+                                and now_live_t >= float(getattr(self, "_msfs_live_bgl_retry_after", {}).get(_lic, 0.0))
+                                and int(getattr(self, "_msfs_live_bgl_retry_counts", {}).get(_lic, 0)) < 4
+                            ):
+                                self._msfs_live_bgl_inflight.add(_lic)
+                                threading.Thread(
+                                    target=self._refresh_active_airport_from_live_msfs_bgl,
+                                    args=(_lic,),
+                                    daemon=True,
+                                ).start()
             if sc_conn and u_lat is not None:
                 if "departure" in fd and fd["departure"] and fd["departure"].get("lat") is not None:
                     d_dep = haversine(u_lat, u_lon, fd["departure"]["lat"], fd["departure"]["lon"])
@@ -11103,7 +13496,12 @@ class GateFinderBackend:
                             prev_pos = getattr(self, "_last_dep_route_pos", None)
                             prev_key = getattr(self, "_last_dep_route_key", None)
                             dep_via_k = None if dep.get("atc_taxi_via") is None else tuple(dep.get("atc_taxi_via"))
-                            cur_key = (dep.get("icao"), dep.get("gate"), dep.get("selected_runway"), dep_via_k, bool(dep.get("custom_taxi_mode")), bool(u_og))
+                            dep_tp_raw = None if dep.get("custom_taxi_mode") else dep.get("atc_taxi_path")
+                            dep_tp_k = (
+                                (len(dep_tp_raw), round(float(dep_tp_raw[0][0]), 5), round(float(dep_tp_raw[-1][0]), 5))
+                                if dep_tp_raw and len(dep_tp_raw) >= 2 else None
+                            )
+                            cur_key = (dep.get("icao"), dep.get("gate"), dep.get("selected_runway"), dep_via_k, dep_tp_k, bool(dep.get("custom_taxi_mode")), bool(u_og))
                             cur_dep_status = (dep.get("taxi_route") or {}).get("live_status")
                             back_at_gate = (d_dep < 55.0 and (u_gs or 0.0) < 3.0 and u_og is not False)
                             if cur_dep_status == "ON_RUNWAY" and not back_at_gate and prev_key == cur_key:
@@ -11121,7 +13519,8 @@ class GateFinderBackend:
                                     runway_id=dep.get("selected_runway"),
                                     user_lat=u_lat, user_lon=u_lon, user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
                                     gate_hdg=dep.get("heading"), no_pushback=dep.get("no_pushback", False),
-                                    atc_taxi_via=dep.get("atc_taxi_via")
+                                    atc_taxi_via=dep.get("atc_taxi_via"),
+                                    atc_taxi_path=dep_tp_raw
                                 )
                                 self.current_flight_data["departure"]["taxi_route"] = dep["taxi_route"]
                                 self._last_dep_route_pos = (u_lat, u_lon)
@@ -11159,7 +13558,12 @@ class GateFinderBackend:
                             prev_pos = getattr(self, "_last_arr_route_pos", None)
                             prev_key = getattr(self, "_last_arr_route_key", None)
                             arr_via_k = None if arr.get("atc_taxi_via") is None else tuple(arr.get("atc_taxi_via"))
-                            cur_key = (arr.get("icao"), arr.get("gate"), arr.get("selected_runway"), arr_via_k, bool(arr.get("custom_taxi_mode")), bool(u_og))
+                            arr_tp_raw = None if arr.get("custom_taxi_mode") else arr.get("atc_taxi_path")
+                            arr_tp_k = (
+                                (len(arr_tp_raw), round(float(arr_tp_raw[0][0]), 5), round(float(arr_tp_raw[-1][0]), 5))
+                                if arr_tp_raw and len(arr_tp_raw) >= 2 else None
+                            )
+                            cur_key = (arr.get("icao"), arr.get("gate"), arr.get("selected_runway"), arr_via_k, arr_tp_k, bool(arr.get("custom_taxi_mode")), bool(u_og))
                             need_recalc = (
                                 not arr.get("taxi_route")
                                 or prev_pos is None
@@ -11172,7 +13576,8 @@ class GateFinderBackend:
                                     runway_id=arr.get("selected_runway"),
                                     user_lat=u_lat, user_lon=u_lon, user_hdg=u_hdg, user_gs=u_gs, user_on_ground=u_og,
                                     gate_hdg=arr.get("heading"), no_pushback=arr.get("no_pushback", False),
-                                    atc_taxi_via=arr.get("atc_taxi_via")
+                                    atc_taxi_via=arr.get("atc_taxi_via"),
+                                    atc_taxi_path=arr_tp_raw
                                 )
                                 if arr["taxi_route"] and arr["taxi_route"].get("runway_id"):
                                     arr["selected_runway"] = arr["taxi_route"]["runway_id"]
@@ -11207,8 +13612,13 @@ class GateFinderBackend:
             fd["interop_hub"] = self.interop_hub.get_hub_status_payload()
         for _ph_k in ("departure", "arrival"):
             _apt_d = fd.get(_ph_k)
-            if isinstance(_apt_d, dict) and not _apt_d.get("city") and _apt_d.get("icao"):
-                _apt_d["city"] = self.get_airport_city(_apt_d["icao"], lat=_apt_d.get("lat"), lon=_apt_d.get("lon"))
+            if isinstance(_apt_d, dict):
+                if not _apt_d.get("city") and _apt_d.get("icao"):
+                    _apt_d["city"] = self.get_airport_city(_apt_d["icao"], lat=_apt_d.get("lat"), lon=_apt_d.get("lon"))
+                if _apt_d.get("icao") and _apt_d.get("gate"):
+                    self._apply_stand_display_fields(_apt_d)
+                if _apt_d.get("icao"):
+                    _apt_d["gsx_profile_status"] = self.get_gsx_profile_status(_apt_d["icao"])
         fd["pending_live_stand_prompt"] = getattr(self, "pending_live_stand_prompt", None)
         fd["pending_simbrief_mismatch"] = getattr(self, "pending_simbrief_mismatch", None)
         fd["suppress_popups_in_cockpit"] = bool(self.config.settings.get("suppress_popups_in_cockpit", False))
@@ -11220,7 +13630,7 @@ class GateFinderBackend:
             fd["aircraft_version"] = re.sub(r"\s*•\s*", " - ", str(fd["aircraft_version"]))
         fd["camaieu_palette"] = self.get_airline_camaieu_palette(al_code_cam)
         fd["default_mismatch_action"] = str(self.config.settings.get("default_mismatch_action", "ask") or "ask")
-        fd["app_version"] = "2.1.0"
+        fd["app_version"] = "2.1.5"
         return fd
 
     def scan_gsx_profiles(self):
@@ -11233,7 +13643,7 @@ class GateFinderBackend:
         unknown = set()
         for filename in os.listdir(gsx_path):
             if filename.lower().endswith('.ini'):
-                if filename in shared_contributions:
+                if filename in shared_contributions or is_gatefinder_profile_filename(filename):
                     continue
                 icao = extract_icao_from_filename(filename)
                 if not icao:
@@ -11481,8 +13891,8 @@ class GateFinderBackend:
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <title>GateFinder V2.1.0 - Live Web EFB</title>
-    <link rel="stylesheet" href="/GateFinderPanel.css?v=44" />
+    <title>GateFinder V2.1.5 - Live Web EFB</title>
+    <link rel="stylesheet" href="/GateFinderPanel.css?v=223" />
     <style>
         html, body {
             margin: 0;
@@ -11827,11 +14237,11 @@ class GateFinderBackend:
             display: none !important;
         }
     </style>
-    <script type="text/javascript" src="/GateFinderPanel.js?v=210"></script>
+    <script type="text/javascript" src="/GateFinderPanel.js?v=223"></script>
 </head>
 <body class="border-box color-white">
     <gsx-gatefinder-panel>
-        <ingame-ui id="GSX_GateFinder" panel-id="PANEL_GATEFINDER" title="GATEFINDER V2.1.0">
+        <ingame-ui id="GSX_GateFinder" panel-id="PANEL_GATEFINDER" title="GATEFINDER V2.1.5">
             <div id="MainDisplay">
                 <div id="StatusMessage" class="status-message-box">
                     <h2 id="StatusTitle" class="status-title">Awaiting Flight Data</h2>
@@ -11985,7 +14395,8 @@ class GateFinderBackend:
                 let cam = panel.getCamaieu ? panel.getCamaieu(d) : { s1: "#578DA8", s2: "#517B90", s3: "#4A6C7D" };
                 let apt = d[panel.activePhase || "departure"] || {};
                 let tr = apt.taxi_route || {};
-                let standTxt = apt.gate ? ("STAND " + apt.gate) : "NO STAND";
+                let standDisp = apt.gate_display || apt.gate;
+                let standTxt = standDisp ? ("STAND " + standDisp) : "NO STAND";
                 let rwyTxt = apt.selected_runway ? ("RWY " + apt.selected_runway) : "RWY --";
                 let html = '<span class="mob-hud-pill" style="background:' + cam.s1 + ';">' + standTxt + '</span>';
                 html += '<span class="mob-hud-pill" style="background:' + cam.s2 + ';">' + rwyTxt + '</span>';
@@ -12008,13 +14419,16 @@ class GateFinderBackend:
                 let orig = btn.innerText;
                 btn.setAttribute("data-busy", "1");
                 btn.innerText = "...";
-                fetch("/api/simbrief")
+                fetch("/api/simbrief?t=" + Date.now(), { cache: "no-store" })
                     .then(r => r.json())
-                    .then(() => {
+                    .then(res => {
                         btn.removeAttribute("data-busy");
                         btn.innerText = orig;
                         let panel = document.querySelector("gsx-gatefinder-panel");
-                        if (panel && panel.fetchCurrentData) panel.fetchCurrentData();
+                        if (panel) {
+                            if (res && !res.error && panel.ingestFlightData) panel.ingestFlightData(res, true);
+                            if (panel.fetchCurrentData) panel.fetchCurrentData(true);
+                        }
                     })
                     .catch(() => {
                         btn.removeAttribute("data-busy");
@@ -12091,7 +14505,7 @@ class GateFinderBackend:
                             raw_bytes = f.read()
                         if fname.endswith('.html'):
                             ts_b = str(int(time.time())).encode('ascii')
-                            raw_bytes = raw_bytes.replace(b'?v=210', b'?v=' + ts_b).replace(b'?v=209', b'?v=' + ts_b).replace(b'?v=208', b'?v=' + ts_b).replace(b'?v=207', b'?v=' + ts_b).replace(b'?v=206', b'?v=' + ts_b).replace(b'?v=205', b'?v=' + ts_b).replace(b'?v=204', b'?v=' + ts_b).replace(b'?v=203', b'?v=' + ts_b)
+                            raw_bytes = raw_bytes.replace(b'?v=223', b'?v=' + ts_b).replace(b'?v=222', b'?v=' + ts_b).replace(b'?v=219', b'?v=' + ts_b).replace(b'?v=218', b'?v=' + ts_b).replace(b'?v=217', b'?v=' + ts_b).replace(b'?v=216', b'?v=' + ts_b).replace(b'?v=215', b'?v=' + ts_b).replace(b'?v=214', b'?v=' + ts_b).replace(b'?v=213', b'?v=' + ts_b).replace(b'?v=212', b'?v=' + ts_b).replace(b'?v=211', b'?v=' + ts_b).replace(b'?v=210', b'?v=' + ts_b).replace(b'?v=209', b'?v=' + ts_b).replace(b'?v=208', b'?v=' + ts_b).replace(b'?v=207', b'?v=' + ts_b).replace(b'?v=206', b'?v=' + ts_b).replace(b'?v=205', b'?v=' + ts_b).replace(b'?v=204', b'?v=' + ts_b).replace(b'?v=203', b'?v=' + ts_b)
                         self.wfile.write(raw_bytes)
                         return
 
@@ -12125,6 +14539,24 @@ class GateFinderBackend:
                     query = parse_qs(parsed.query)
                     have_dep = query.get('have_dep', [''])[0].strip().upper()
                     have_arr = query.get('have_arr', [''])[0].strip().upper()
+                    have_charts_raw = query.get('have_charts', [''])[0].strip().upper()
+                    have_revs = {}
+                    for tok_hc in have_charts_raw.split(','):
+                        tok_hc = tok_hc.strip()
+                        if not tok_hc:
+                            continue
+                        if ':' in tok_hc:
+                            hc_ic, hc_rv = tok_hc.split(':', 1)
+                            try:
+                                have_revs[hc_ic.strip()] = int(hc_rv.strip())
+                            except Exception:
+                                have_revs[hc_ic.strip()] = 0
+                        else:
+                            have_revs[tok_hc] = 0
+                    if have_dep and have_dep not in have_revs:
+                        have_revs[have_dep] = 0
+                    if have_arr and have_arr not in have_revs:
+                        have_revs[have_arr] = 0
                     self.send_response(200)
                     self.end_headers()
                     bi = APIHandler.backend_instance
@@ -12137,14 +14569,15 @@ class GateFinderBackend:
                             pass
                     fd = bi.get_dynamic_flight_data()
                     if fd:
-                        if have_dep and fd.get("departure") and fd["departure"].get("icao") == have_dep:
-                            dep_copy = dict(fd["departure"])
-                            dep_copy.pop("chart_data", None)
-                            fd["departure"] = dep_copy
-                        if have_arr and fd.get("arrival") and fd["arrival"].get("icao") == have_arr:
-                            arr_copy = dict(fd["arrival"])
-                            arr_copy.pop("chart_data", None)
-                            fd["arrival"] = arr_copy
+                        for _ph_hc in ("departure", "arrival"):
+                            _apt_hc = fd.get(_ph_hc)
+                            if _apt_hc and _apt_hc.get("icao"):
+                                _ic_hc = _apt_hc["icao"].upper()
+                                _cur_rev = int((_apt_hc.get("chart_data") or {}).get("_stand_rev") or 0)
+                                if _ic_hc in have_revs and have_revs[_ic_hc] >= _cur_rev:
+                                    _apt_copy = dict(_apt_hc)
+                                    _apt_copy.pop("chart_data", None)
+                                    fd[_ph_hc] = _apt_copy
                     else:
                         pmm = getattr(bi, "pending_simbrief_mismatch", None)
                         if pmm:
@@ -12182,11 +14615,18 @@ class GateFinderBackend:
                     return
 
                 if parsed.path == '/api/set_taxi_via':
-                    query = parse_qs(parsed.query)
+                    query = parse_qs(parsed.query, keep_blank_values=True)
                     phase = query.get('phase', ['departure'])[0].strip().lower()
                     action = query.get('action', [''])[0].strip().lower() or None
                     toggle_twy = query.get('toggle', [''])[0].strip().upper() or None
                     remove_twy = query.get('remove', [''])[0].strip().upper() or None
+                    remove_idx_raw = query.get('remove_idx', [''])[0].strip()
+                    remove_idx = None
+                    if remove_idx_raw != '':
+                        try:
+                            remove_idx = int(remove_idx_raw)
+                        except ValueError:
+                            remove_idx = None
                     via_raw = query.get('via', [''])[0].strip()
                     via_list = [x.strip().upper() for x in via_raw.split(',') if x.strip()] if 'via' in query else None
                     APIHandler.backend_instance.set_custom_taxi_via(
@@ -12194,7 +14634,8 @@ class GateFinderBackend:
                         action=action,
                         toggle_twy=toggle_twy,
                         remove_twy=remove_twy,
-                        via_list=via_list
+                        via_list=via_list,
+                        remove_idx=remove_idx,
                     )
                     self.send_response(200)
                     self.end_headers()
@@ -12202,13 +14643,24 @@ class GateFinderBackend:
                     self.wfile.write(json.dumps(fd).encode())
                     return
 
-                if parsed.path == '/api/set_arrival':
+                if parsed.path in ('/api/set_arrival', '/api/set_departure', '/api/set_airport'):
                     query = parse_qs(parsed.query)
                     icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
+                    if parsed.path == '/api/set_departure':
+                        phase_q = 'departure'
+                    elif parsed.path == '/api/set_arrival':
+                        phase_q = 'arrival'
+                    else:
+                        phase_q = query.get('phase', ['arrival'])[0].strip().lower()
+                        if phase_q not in ('departure', 'arrival'):
+                            phase_q = 'arrival'
                     bi = APIHandler.backend_instance
                     try:
-                        bi.change_arrival_airport(icao_q)
-                        bi._gui_force_phase = "arrival"
+                        if phase_q == 'departure':
+                            bi.change_departure_airport(icao_q)
+                        else:
+                            bi.change_arrival_airport(icao_q)
+                        bi._gui_force_phase = phase_q
                         bi._gui_sync_needed = True
                         self.send_response(200)
                         self.end_headers()
@@ -12218,10 +14670,10 @@ class GateFinderBackend:
                         self.send_response(400)
                         self.end_headers()
                         self.wfile.write(json.dumps({"error": str(ve)}).encode('utf-8'))
-                    except Exception as ex_arr:
+                    except Exception as ex_apt:
                         self.send_response(500)
                         self.end_headers()
-                        self.wfile.write(json.dumps({"error": str(ex_arr)}).encode('utf-8'))
+                        self.wfile.write(json.dumps({"error": str(ex_apt)}).encode('utf-8'))
                     return
 
                 if parsed.path == '/api/set_gate':
@@ -12257,6 +14709,89 @@ class GateFinderBackend:
                     self.end_headers()
                     fd = APIHandler.backend_instance.get_dynamic_flight_data()
                     self.wfile.write(json.dumps(fd).encode())
+                    return
+
+                if parsed.path == '/api/gsx_profile_status':
+                    query = parse_qs(parsed.query)
+                    icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
+                    refresh_q = query.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+                    st = APIHandler.backend_instance.get_gsx_profile_status(icao_q, force_refresh=refresh_q)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(st).encode('utf-8'))
+                    return
+
+                if parsed.path == '/api/generate_gsx_profile':
+                    query = parse_qs(parsed.query)
+                    icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
+                    bak_q = query.get('backup_existing', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+                    force_hc_q = query.get('force_handcrafted', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+                    bi = APIHandler.backend_instance
+                    try:
+                        res = bi.generate_gsx_profile(
+                            icao_q,
+                            backup_existing=bak_q,
+                            allow_osm_fetch=True,
+                            force_handcrafted=force_hc_q,
+                        )
+                        if res.get("ok"):
+                            bi._gui_sync_needed = True
+                            res["flight_data"] = bi.get_dynamic_flight_data()
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(res).encode('utf-8'))
+                    except Exception as ex_gen:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "icao": icao_q, "error": str(ex_gen)}).encode('utf-8'))
+                    return
+
+                if parsed.path == '/api/clear_all_gsx_profiles':
+                    bi = APIHandler.backend_instance
+                    try:
+                        res = bi.clear_all_gatefinder_gsx_profiles()
+                        bi._gui_sync_needed = True
+                        res["flight_data"] = bi.get_dynamic_flight_data()
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(res).encode('utf-8'))
+                    except Exception as ex_clr:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "error": str(ex_clr)}).encode('utf-8'))
+                    return
+
+                if parsed.path == '/api/restore_gsx_profile':
+                    query = parse_qs(parsed.query)
+                    icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
+                    bi = APIHandler.backend_instance
+                    try:
+                        res = bi.restore_gsx_profile(icao_q)
+                        if res.get("ok"):
+                            bi._gui_sync_needed = True
+                            res["flight_data"] = bi.get_dynamic_flight_data()
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(res).encode('utf-8'))
+                    except Exception as ex_rst:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "icao": icao_q, "error": str(ex_rst)}).encode('utf-8'))
+                    return
+
+                if parsed.path == '/api/batch_generate_gsx_profiles':
+                    query = parse_qs(parsed.query)
+                    action = query.get('action', ['status'])[0].strip().lower()
+                    bi = APIHandler.backend_instance
+                    if action == 'start':
+                        res = bi.start_batch_generate_gsx_profiles()
+                    elif action == 'cancel':
+                        res = bi.cancel_batch_gsx_generation()
+                    else:
+                        res = bi.get_batch_gsx_status()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(res).encode('utf-8'))
                     return
 
                 if parsed.path == '/api/resolve_live_stand':
