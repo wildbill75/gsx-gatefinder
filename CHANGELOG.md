@@ -5,7 +5,7 @@
 ### 🛣️ Manual Taxiway Route Builder & Lido Map Badge Interaction Fixes
 - **Client-Owned Ordered Taxiway List & Proper Toggle Semantics (`GateFinderPanel.js`, `src/backend.py`, `src/gui.py`):**
   - Replaced stateless single-item taxiway toggles with a client-owned ordered pick list sent in full via `/api/set_taxi_via?via=A,B,C` and serialized through an in-flight request queue so fast double-clicks or VR jitter never drop or cancel clicks.
-  - Clicking a map taxiway badge now appends to the ordered pick list (supporting intentional revisits like `A, B, A`); clicking the most recently added pick again removes only that last entry; clicking a sidebar pill removes by exact index instead of by name.
+  - Clicking a map taxiway badge adds it to the ordered pick list and turns it green; clicking a selected taxiway again switches it off, wherever it is in the list; clicking a sidebar pill removes by exact index instead of by name.
   - Disabled automatic detour pruning (`prune_conflicting_taxi_via`) and topological re-sorting (`_topo_key`) for manual user picks so the exact user-chosen sequence is always respected.
 - **A* Routing Admissibility, Loop Preservation & Departure Holding Points (`src/taxi_router.py`):**
   - Scaled the A* heuristic cleanly (`0.10 * haversine` when taxiway picks are active, `<= 0.12` edge multiplier) so A* reliably routes through user-picked taxiways that temporarily head away from the runway or stand.
@@ -18,7 +18,7 @@
 - **Improved Map Badge Visibility & Closest-Distance Click Hit-Testing:**
   - Enabled clickable map badges for named `taxilane` edges (e.g., `INN 5`) in addition to standard taxiways, increased badge length limit to 10 characters, reduced badge spacing thresholds with a fallback pass so short connectors always get a clickable badge, and updated canvas hit-testing to choose between overlapping runway threshold circles and taxiway badges by closest pixel distance.
 
-### 🚀 Universal MSFS BGL Parking-First Engine & Automatic Realistic GSX Profile Generator
+### 🚀 Universal MSFS BGL Parking-First Engine & On-Demand GSX Profiles
 - **Global MSFS 2020 / MSFS 2024 Multi-Layer BGL & Live `TAXI_PARKING` Complete Stand Coverage (`APRON 5`, `479`, `502`, `503` & All `RAMP_GA*`):**
   - Added multi-layer BGL `TAXI_PARKING` merging (`Official` base -> World Updates / `StreamedPackages` -> `Community` -> `Community2024`, including parking-only and apron-expansion patch BGLs with `0` runways or `< 6` taxi paths) so newly added aprons (e.g., `APRON 5` stands `502`, `503`) and every `RAMP_GA`, `RAMP_GA_SMALL`, `RAMP_GA_MEDIUM`, `RAMP_GA_LARGE`, `RAMP_CARGO`, `DOCK_GA`, and `GATE_*` position are preserved across the Lido map, Desktop & Panel stand pickers, and generated `gatefinder_<ICAO>.ini` / `.py` profiles.
   - Hardened live MSFS 2020/2024 `SimConnect_RequestFacilityData(TAXI_PARKING)` using the latest MSFS 2024 SDK `SimConnect.dll`, explicit 64-bit `ctypes` bindings, `SIMCONNECT_RECV_ID_EXCEPTION` handling with automatic 7-field fallback, `SIMCONNECT_FACILITY_DATA_TYPE` decoding, `simconnect_debug.log` diagnostics, and Main Menu awareness (waiting until active flight instead of blacklisting cloud-streamed MSFS 2024 airports like `EVRA`, with automatic stand-label remapping, map/EFB live `_stand_rev` refresh, and automatic `gatefinder_<ICAO>.ini` upgrade).
@@ -26,25 +26,17 @@
 - **Universal MSFS BGL Parking-First Resolution Engine Across ALL GSX Profiles:**
   - Treats the active airport's MSFS BGL `TAXI_PARKING` record (`PARKING 218`, `GATE A 12`, `RAMP 4`, etc.) as the immutable primary stand identifier across third-party Flightsim.to GSX `.ini`/`.py` profiles, GateFinder-generated profiles, and default airports.
   - Resolves every GSX `.ini` (`customname`) and `.py` (`CustomizedName`) entry back to its underlying MSFS BGL stand by section name and GPS proximity (`<= 25m`), storing `msfs_stand` and `gsx_alias` separately so top Departure/Arrival pills, the sidebar hero stand card, ATC taxi clearance badges, and Lido map tags/tooltips consistently display `STAND 218 (Gate C25)` (or `STAND 218` when no distinct alias exists).
-  - Upgraded generated `gatefinder_<ICAO>.ini` and `.py` files to the `dual_label_v2` schema (`[PARKING 218]` + `customname = Stand 218 (Gate 31)`) with automatic in-place upgrade of any legacy GateFinder profiles upon loading or batch refresh.
 - **Airport Naming (`EVRA - Riga Intl`), `AFL` (`Aeroflot`) & 50/50 Split-Screen Polish:**
   - Expanded built-in airport display names (`EVRA - Riga Intl`, Baltic, Eastern European, Nordic, Mediterranean, MENA, US & APAC hubs) and prevented unknown airport fallbacks from duplicating the ICAO code as `EVRA - Evra`.
   - Verified `AFL` maps cleanly to `Aeroflot` (including telephony callsign `AEROFLOT`) while `AFR` remains `Air France`.
   - Lowered minimum window dimensions (`780 x 560` DPI-scaled) with responsive `SimBrief` / `DEP` / `ARR` header compaction so GateFinder snaps cleanly into a 50/50 split-screen on 1080p monitors at 100%, 125%, and 150% DPI scaling.
-- **Single-Airport Realistic GSX Profile Generator (`src/gsx_profile_generator.py`):**
-  - Generates paired `gatefinder_<ICAO>.ini` and `gatefinder_<ICAO>.py` files directly inside `%APPDATA%\Virtuali\GSX\MSFS\` (or your custom configured GSX Profile Path) with one click from the airport sidebar on Desktop, MSFS In-Game Toolbar/VR Panel, MSFS 2024 EFB, Fenix 3D Cockpit EFB, and Web EFB.
-  - Cross-references MSFS BGL parking records (`TAXI_PARKING`, jetway presence, parking radius, coordinates) with OpenStreetMap airport features (`aeroway=gate` refs, terminal polygons, `operator`/`airline` tags) and `airlines_terminals.json` to populate `customname`, `group` (Terminal / Pier / Apron), realistic ICAO `airlinecodes`, safe `maxwingspan` computed from BGL radius and neighbor stand spacing, and `walkin` / `jetway` / `marshaller` flags.
-  - Deliberately omits arbitrary ground-vehicle and 3D VDGS coordinates so GSX Pro always uses safe relative default offsets with zero terminal-building collisions.
-  - Generates a syntax-validated GSX Python customization script (`gatefinder_<ICAO>.py`) implementing `CustomizedName` and terminal grouping so GSX's in-sim menu displays real gate labels alongside the underlying MSFS stand numbers.
-  - Immediately reloads GSX profile metadata in the backend (`extract_icao_from_filename` updated for `gatefinder_<ICAO>.ini/.py`) so GateFinder headers, airlines, stand aliases, and GSX arrival automation reflect the new profile right away.
-- **Safe Backup & One-Click Restore for Existing `.ini` and `.py` Profiles:**
-  - Automatically scans for existing third-party `.ini` and `.py` files (including `_handler.py`) matching an airport ICAO before generating.
-  - Never silently deletes user files: prompts to safely move existing `.ini` and `.py` profiles into `%APPDATA%\Virtuali\GSX\MSFS\_GateFinder_Backup\<ICAO>\` before generating `gatefinder_<ICAO>.ini` + `.py`.
-  - Provides a one-click **Restore Original Profile** button whenever a backup exists, deleting `gatefinder_<ICAO>.ini` + `.py` and restoring all backed-up `.ini`/`.py` files cleanly.
-- **Batch Generate Default GSX Profiles, Auto-Generate on Load, Handcrafted Exclusion & One-Click Clear All:**
-  - Automatically detects and excludes Asobo / Microsoft handcrafted & bespoke airports (`asobo-airport-*`, `microsoft-airport-*`, `fs-base-airport-*`, plus all MSFS 2020/2024 Deluxe, Premium & World Update hubs such as `KDFW`, `KJFK`, `KLAX`, `KATL`, `KDEN`, `KSFO`, `LFPG`, `LFMN`, `EGLL`, `EDDF`, `EDDM`, `EHAM`, `LEMD`, `LIRF`, `LOWI`, `LSZH`, `RJTT`, `YSSY`, `NZQN`) from automatic and batch generation to avoid conflicting with GSX Pro's native jetway replacements, showing `Native GSX / Asobo Airport (Skipped)` in the sidebar with an explicit manual `Force Generate GSX` confirmation override.
-  - Automatically generates `gatefinder_<ICAO>.ini` + `.py` in a non-blocking background thread whenever a standard default airport is loaded (via SimBrief, manual ICAO lookup, or SimConnect position) without an existing custom GSX profile or third-party scenery, immediately reloading stand metadata.
-  - Added a background **Batch Generate Default GSX Profiles** action with live progress bar and cancellation in Settings (`ATC, GSX PRO & ONLINE TRAFFIC`) that strictly skips both third-party `.ini`/`.py` profiles and handcrafted Asobo/Microsoft airports, alongside a one-click **Clear All GF GSX Profiles** button (Desktop Settings & In-Game Panel / EFB) that removes only `gatefinder_*.ini` and `gatefinder_*.py` files while leaving all third-party profiles and `_GateFinder_Backup` untouched.
+- **GSX Profiles On Demand, Airline Codes Only (`src/gsx_profile_generator.py`):**
+  - When an airport of your flight has no GSX profile (neither in the GSX folder nor inside its scenery) and GateFinder knows which airlines use its stands, the airport panel shows **Create GSX Profile**. One airport is asked about at a time, departure first and then arrival; **Later** skips it until GateFinder restarts. Nothing is generated without that click.
+  - The file is named `<icao>-gatefinder.ini`, the form GSX loads, and only holds the airline codes of each stand. Parking system, marshaller, jetways, buses, pushback and ground operators stay automatic in GSX.
+  - An existing profile is never rewritten, so your own edits made in GSX are kept. Restart Couatl from the GSX menu to load a new profile.
+  - GateFinder keeps using the simulator's stand list: its own partial profiles are not read back.
+  - **Settings > GSX Profiles > Remove GateFinder Profiles** removes the files GateFinder made (including the older `gatefinder_<ICAO>` ones, which GSX never loaded) and restores any profile an earlier version had moved to `_GateFinder_Backup`.
+  - The batch "default profiles" generation and the silent automatic generation are gone.
 
 ---
 

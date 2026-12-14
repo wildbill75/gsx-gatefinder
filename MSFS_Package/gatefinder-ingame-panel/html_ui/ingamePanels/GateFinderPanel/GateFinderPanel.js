@@ -22,6 +22,7 @@ class GSXGateFinderPanel extends TemplateElement {
         this.centerLon = 0.0;
         this.metersPerPixel = 4.0;
         this.initialFitDone = false;
+        this._viewAdjusted = false;
         this.isDragging = false;
         this.dragOriginX = 0;
         this.dragOriginY = 0;
@@ -261,13 +262,13 @@ class GSXGateFinderPanel extends TemplateElement {
                     margin-left: ${px(6, spS)} !important;
                 }
                 gsx-gatefinder-panel.is-ingame-panel .chart-top-bar {
-                    min-height: ${px(48, btnS)} !important;
+                    min-height: ${px(48, scaleBtnS)} !important;
                     padding: ${px(6, padS)} ${px(12, padS)} !important;
                     ${wrapTopBarCss}
                 }
                 gsx-gatefinder-panel.is-ingame-panel .sc-status-pill {
-                    height: ${px(34, btnS)} !important;
-                    font-size: ${px(12.5, btnS)} !important;
+                    height: ${px(34, scaleBtnS)} !important;
+                    font-size: ${px(12.5, scaleBtnS)} !important;
                     padding: 0 ${px(13, padS)} !important;
                     margin-right: ${px(8, spS)} !important;
                     margin-top: ${px(2, spS)} !important;
@@ -277,11 +278,11 @@ class GSXGateFinderPanel extends TemplateElement {
                     flex-wrap: wrap !important;
                 }
                 gsx-gatefinder-panel.is-ingame-panel .chart-btn {
-                    min-width: ${px(42, btnS)} !important;
-                    min-height: ${px(34, btnS)} !important;
-                    height: ${px(34, btnS)} !important;
+                    min-width: ${px(42, scaleBtnS)} !important;
+                    min-height: ${px(34, scaleBtnS)} !important;
+                    height: ${px(34, scaleBtnS)} !important;
                     padding: 0 ${px(12, padS)} !important;
-                    font-size: ${px(13, btnS)} !important;
+                    font-size: ${px(13, scaleBtnS)} !important;
                     margin-left: ${px(7, spS)} !important;
                     margin-top: ${px(2, spS)} !important;
                     margin-bottom: ${px(2, spS)} !important;
@@ -365,6 +366,16 @@ class GSXGateFinderPanel extends TemplateElement {
             .replace(/\s*[\u2022\u00b7\u25aa\u25cf]\s*/g, " - ")
             .replace(/[\u2794\u2192]/g, "->")
             .trim();
+    }
+
+    escapeHtml(value) {
+        // Names come from OSM, GSX profiles and SimBrief: never let them become markup in innerHTML
+        return String(value === undefined || value === null ? "" : value)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
     }
 
     getApiBase() {
@@ -672,6 +683,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 justify-content: space-between !important;
                 padding: 7px 12px !important;
                 flex-shrink: 0 !important;
+                flex-wrap: wrap !important;
             }
             .sc-status-pill {
                 display: inline-flex !important;
@@ -691,6 +703,12 @@ class GSXGateFinderPanel extends TemplateElement {
                 pointer-events: auto !important;
                 display: flex !important;
                 align-items: center !important;
+                flex-wrap: wrap !important;
+                justify-content: flex-end !important;
+                flex-shrink: 1 !important;
+                min-width: 0 !important;
+                max-width: 100% !important;
+                margin-left: auto !important;
             }
             .chart-btn {
                 position: relative !important;
@@ -924,6 +942,8 @@ class GSXGateFinderPanel extends TemplateElement {
         let h = wrap.clientHeight || 0;
         if (w < 100 || h < 100) return false;
         if (this.canvasW !== w || this.canvasH !== h) {
+            let oldW = this.canvasW || 0;
+            let oldH = this.canvasH || 0;
             this.canvasW = w;
             this.canvasH = h;
             let pad = this.basePad || 140;
@@ -936,9 +956,31 @@ class GSXGateFinderPanel extends TemplateElement {
             canvas.style.left = (-pad) + "px";
             canvas.style.top = (-pad) + "px";
             this.lastBaseKey = "";
+            this.reframeAfterResize(oldW, oldH);
             return true;
         }
         return false;
+    }
+
+    isPhoneLayout() {
+        // Set by the Web EFB page on small screens, where toolbar labels must stay short
+        return Boolean(document.body && document.body.classList.contains("env-phone"));
+    }
+
+    followLabel() {
+        return this.isPhoneLayout() ? "Follow" : "Follow + Hdg Up";
+    }
+
+    reframeAfterResize(oldW, oldH) {
+        // The follow camera computes its own framing on each update
+        if (oldW < 100 || oldH < 100 || !this.initialFitDone || this.followAircraft || !this.currentData) return;
+        if (this.viewMode === "route" && !this._viewAdjusted) {
+            this.fitRouteView();
+            return;
+        }
+        // Zoom chosen by the user: keep the same ground visible in the new size
+        let ratio = Math.min(oldW, oldH) / Math.min(this.canvasW, this.canvasH);
+        this.metersPerPixel = Math.max(0.22, Math.min(25.0, this.metersPerPixel * ratio));
     }
 
     resetCanvasTransform() {
@@ -965,6 +1007,7 @@ class GSXGateFinderPanel extends TemplateElement {
         this.hideStandTooltip();
         this.closeStandContextModal();
         this.metersPerPixel = newMpp;
+        this._viewAdjusted = true;
         if (this.followAircraft) {
             this.followUserZoomMpp = newMpp;
         }
@@ -1214,6 +1257,7 @@ class GSXGateFinderPanel extends TemplateElement {
         }
 
         let qs = "phase=" + encodeURIComponent(phase);
+        if (params.action) this._pickedBadges = {};
         if (params.action === "auto") {
             this._clientTaxiVia[phase] = null;
             aptData.custom_taxi_mode = false;
@@ -1230,13 +1274,10 @@ class GSXGateFinderPanel extends TemplateElement {
             if (!Array.isArray(this._clientTaxiVia[phase])) {
                 this._clientTaxiVia[phase] = [twyU];
             } else {
-                let nextList = this._clientTaxiVia[phase].slice();
-                let lastNorm = nextList.length > 0
-                    ? String(nextList[nextList.length - 1]).replace(/[\s_\-]+/g, "").toUpperCase()
-                    : "";
-                if (lastNorm && lastNorm === twyNorm) {
-                    nextList.pop();
-                } else {
+                let nextList = this._clientTaxiVia[phase].filter(
+                    x => String(x).replace(/[\s_\-]+/g, "").toUpperCase() !== twyNorm
+                );
+                if (nextList.length === this._clientTaxiVia[phase].length) {
                     nextList.push(twyU);
                 }
                 this._clientTaxiVia[phase] = nextList;
@@ -1410,13 +1451,13 @@ class GSXGateFinderPanel extends TemplateElement {
 
         modal.innerHTML =
             '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:3px;">' +
-                '<span style="font-size:13.5px;font-weight:700;color:#F8FAFC;">' + titleTxt + '</span>' +
+                '<span style="font-size:13.5px;font-weight:700;color:#F8FAFC;">' + this.escapeHtml(titleTxt) + '</span>' +
                 '<span id="BtnCloseStandCtx" style="font-size:13px;font-weight:700;color:#94A3B8;cursor:pointer;padding:2px 6px;border-radius:5px;">X</span>' +
             '</div>' +
             '<div style="font-size:11.5px;font-weight:700;color:#38BDF8;margin-bottom:10px;">' + subHdrTxt + '</div>' +
-            '<div id="BtnWarpStandCtx" style="display:flex;align-items:center;justify-content:center;height:36px;background-color:#0284C7;color:#FFFFFF;font-size:13px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;margin-bottom:' + (sh.isAssigned ? '2px' : '7px') + ';">' + planeSvg + '<span>Reposition Aircraft to ' + dispLbl + '</span></div>' +
+            '<div id="BtnWarpStandCtx" style="display:flex;align-items:center;justify-content:center;height:36px;background-color:#0284C7;color:#FFFFFF;font-size:13px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;margin-bottom:' + (sh.isAssigned ? '2px' : '7px') + ';">' + planeSvg + '<span>Reposition Aircraft to ' + this.escapeHtml(dispLbl) + '</span></div>' +
             (!sh.isAssigned
-                ? '<div id="BtnSelectStandCtx" style="display:flex;align-items:center;justify-content:center;height:32px;background-color:#1E293B;color:#E2E8F0;font-size:12.5px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;">Select Stand ' + dispLbl + ' Only</div>'
+                ? '<div id="BtnSelectStandCtx" style="display:flex;align-items:center;justify-content:center;height:32px;background-color:#1E293B;color:#E2E8F0;font-size:12.5px;font-weight:700;border-radius:7px;cursor:pointer;padding:0 14px;">Select Stand ' + this.escapeHtml(dispLbl) + ' Only</div>'
                 : '');
 
         let btnClose = modal.querySelector("#BtnCloseStandCtx");
@@ -1524,7 +1565,8 @@ class GSXGateFinderPanel extends TemplateElement {
         if (this.twyHitboxes && this.twyHitboxes.length > 0) {
             for (let i = this.twyHitboxes.length - 1; i >= 0; i--) {
                 let th = this.twyHitboxes[i];
-                if (mx >= th.x0 - 4 && mx <= th.x1 + 4 && my >= th.y0 - 4 && my <= th.y1 + 4) {
+                let tol = window.IS_FENIX_EFB_APP ? 12 : 4;
+                if (mx >= th.x0 - tol && mx <= th.x1 + tol && my >= th.y0 - tol && my <= th.y1 + tol) {
                     let cx = (th.x0 + th.x1) * 0.5;
                     let cy = (th.y0 + th.y1) * 0.5;
                     let d = Math.hypot(mx - cx, my - cy);
@@ -1538,6 +1580,9 @@ class GSXGateFinderPanel extends TemplateElement {
 
         if (bestTwy && (!bestRwy || bestTwyDist <= bestRwyDist || bestRwy.isActive)) {
             this.closeStandContextModal();
+            // Remember the badge that was touched so that it is the one that lights up
+            if (!this._pickedBadges) this._pickedBadges = {};
+            if (bestTwy.key) this._pickedBadges[bestTwy.key] = true;
             this.requestTaxiViaChange({ toggle: bestTwy.ref });
             return;
         }
@@ -1807,8 +1852,8 @@ class GSXGateFinderPanel extends TemplateElement {
         }
         if (btnAPC && btnAPC.textContent !== "Gate") btnAPC.textContent = "Gate";
         if (btnAGC && btnAGC.textContent !== "Route") btnAGC.textContent = "Route";
-        if (btnFollow && btnFollow.textContent !== "Follow + Hdg Up") {
-            btnFollow.textContent = "Follow + Hdg Up";
+        if (btnFollow && btnFollow.textContent !== this.followLabel()) {
+            btnFollow.textContent = this.followLabel();
         }
 
         if (btnZoomIn) this.bindReliableBtn(btnZoomIn, () => { this.applyZoomFactor(0.75); });
@@ -1962,6 +2007,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 let dLon = -(effDx * this.metersPerPixel) / (111320.0 * cosLat);
                 this.centerLat = this.dragStartLat + dLat;
                 this.centerLon = this.dragStartLon + dLon;
+                if (Math.abs(dx) > 3 || Math.abs(dy) > 3) this._viewAdjusted = true;
                 if (this.followAircraft && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
                     this.followPanLatOffset = (this.followPanLatOffset || 0.0) + dLat;
                     this.followPanLonOffset = (this.followPanLonOffset || 0.0) + dLon;
@@ -2455,8 +2501,8 @@ class GSXGateFinderPanel extends TemplateElement {
             let hdrCol = hit.isAssigned ? "#FDBA74" : "#22D3EE";
             tip.style.borderColor = hit.isAssigned ? "#F0743E" : "#22D3EE";
             tip.innerHTML =
-                '<div style="font-family:monospace;font-size:10px;font-weight:700;color:' + hdrCol + ';margin-bottom:2px;">' + hdrTxt + '</div>' +
-                '<div style="font-size:12px;font-weight:700;color:#ffffff;">' + alTxt + '</div>';
+                '<div style="font-family:monospace;font-size:10px;font-weight:700;color:' + hdrCol + ';margin-bottom:2px;">' + this.escapeHtml(hdrTxt) + '</div>' +
+                '<div style="font-size:12px;font-weight:700;color:#ffffff;">' + this.escapeHtml(alTxt) + '</div>';
         }
         tip.style.display = "block";
         let tw = tip.offsetWidth || 210;
@@ -2542,8 +2588,8 @@ class GSXGateFinderPanel extends TemplateElement {
         applyBg(btnAGC, (!this.followAircraft && this.viewMode === "route") ? cam.s2 : "#2B303B");
 
         if (btnFollow) {
-            if (btnFollow.textContent !== "Follow + Hdg Up") {
-                btnFollow.textContent = "Follow + Hdg Up";
+            if (btnFollow.textContent !== this.followLabel()) {
+                btnFollow.textContent = this.followLabel();
             }
             if (airborne) {
                 applyBg(btnFollow, "#2B303B", "#64748B", "0.5", "not-allowed");
@@ -2553,6 +2599,7 @@ class GSXGateFinderPanel extends TemplateElement {
         }
         if (btnTheme) {
             let wantThemeTxt = (this.themeMode === "day") ? "Map Night" : "Map Day";
+            if (this.isPhoneLayout()) wantThemeTxt = wantThemeTxt.replace("Map ", "");
             if (btnTheme.textContent !== wantThemeTxt) {
                 btnTheme.textContent = wantThemeTxt;
             }
@@ -2993,17 +3040,17 @@ class GSXGateFinderPanel extends TemplateElement {
                 if (isEfbMode) {
                     tabDep.innerHTML =
                         '<span class="efb-phase-title" style="' + phaseTitleStyle + '">DEPARTURE</span>' +
-                        '<span class="efb-phase-val" data-action="change-departure"' + depTipAttr + ' style="' + miniPillStyle + 'cursor:' + depCur + ';color:' + this.brightenForText(cam.s1, 0.48) + ';">' + depIcao + '</span>' +
+                        '<span class="efb-phase-val" data-action="change-departure"' + depTipAttr + ' style="' + miniPillStyle + 'cursor:' + depCur + ';color:' + this.brightenForText(cam.s1, 0.48) + ';">' + this.escapeHtml(depIcao) + '</span>' +
                         phaseSepHtml +
-                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(cam.s2, 0.46) + ';">' + depStand + '</span>' +
+                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(cam.s2, 0.46) + ';">' + this.escapeHtml(depStand) + '</span>' +
                         phaseSepHtml +
-                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(cam.s3, 0.46) + ';">' + depRwy + '</span>';
+                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(cam.s3, 0.46) + ';">' + this.escapeHtml(depRwy) + '</span>';
                 } else {
                     tabDep.innerHTML =
                         '<span class="phase-title" style="' + phaseTitleStyle + '">DEPARTURE</span>' +
-                        '<span class="phase-mini-pill" data-action="change-departure"' + depTipAttr + ' style="' + miniPillStyle + 'cursor:' + depCur + ';background:' + cam.s1 + ';">' + depIcao + '</span>' +
-                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'background:' + cam.s2 + ';">' + depStand + '</span>' +
-                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'margin-right:0;background:' + cam.s3 + ';">' + depRwy + '</span>';
+                        '<span class="phase-mini-pill" data-action="change-departure"' + depTipAttr + ' style="' + miniPillStyle + 'cursor:' + depCur + ';background:' + cam.s1 + ';">' + this.escapeHtml(depIcao) + '</span>' +
+                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'background:' + cam.s2 + ';">' + this.escapeHtml(depStand) + '</span>' +
+                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'margin-right:0;background:' + cam.s3 + ';">' + this.escapeHtml(depRwy) + '</span>';
                 }
             }
         }
@@ -3032,17 +3079,17 @@ class GSXGateFinderPanel extends TemplateElement {
                 if (isEfbMode) {
                     tabArr.innerHTML =
                         '<span class="efb-phase-title" style="' + phaseTitleStyle + '">ARRIVAL</span>' +
-                        '<span class="efb-phase-val" data-action="change-arrival" title="Click to change arrival airport or divert to alternate" style="' + miniPillStyle + 'cursor:pointer;color:' + this.brightenForText(cam.s4, 0.48) + ';">' + arrIcao + '</span>' +
+                        '<span class="efb-phase-val" data-action="change-arrival" title="Click to change arrival airport or divert to alternate" style="' + miniPillStyle + 'cursor:pointer;color:' + this.brightenForText(cam.s4, 0.48) + ';">' + this.escapeHtml(arrIcao) + '</span>' +
                         phaseSepHtml +
-                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(s5, 0.46) + ';">' + arrStand + '</span>' +
+                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(s5, 0.46) + ';">' + this.escapeHtml(arrStand) + '</span>' +
                         phaseSepHtml +
-                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(s6, 0.46) + ';">' + arrRwy + '</span>';
+                        '<span class="efb-phase-val" style="' + miniPillStyle + 'color:' + this.brightenForText(s6, 0.46) + ';">' + this.escapeHtml(arrRwy) + '</span>';
                 } else {
                     tabArr.innerHTML =
                         '<span class="phase-title" style="' + phaseTitleStyle + '">ARRIVAL</span>' +
-                        '<span class="phase-mini-pill" data-action="change-arrival" title="Click to change arrival airport or divert to alternate" style="' + miniPillStyle + 'cursor:pointer;background:' + cam.s4 + ';">' + arrIcao + '</span>' +
-                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'background:' + s5 + ';">' + arrStand + '</span>' +
-                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'margin-right:0;background:' + s6 + ';">' + arrRwy + '</span>';
+                        '<span class="phase-mini-pill" data-action="change-arrival" title="Click to change arrival airport or divert to alternate" style="' + miniPillStyle + 'cursor:pointer;background:' + cam.s4 + ';">' + this.escapeHtml(arrIcao) + '</span>' +
+                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'background:' + s5 + ';">' + this.escapeHtml(arrStand) + '</span>' +
+                        '<span class="phase-mini-pill" style="' + miniPillStyle + 'margin-right:0;background:' + s6 + ';">' + this.escapeHtml(arrRwy) + '</span>';
                 }
             }
         }
@@ -3110,12 +3157,10 @@ class GSXGateFinderPanel extends TemplateElement {
                     : "Click to enter or change departure airport ICAO");
         }
 
-        let gsxProfSt = aptData.gsx_profile_status || {};
         let sig = JSON.stringify([
             this.activePhase, aptData.icao, aptData.name, aptData.gate, aptData.gate_display, aptData.msfs_stand, aptData.gsx_alias, aptData.gate_source, aptData.atc_runway_source,
             aptData.selected_runway, aptData.atc_runway, aptData.bypassed_summary,
-            gsxProfSt.status_code || "", Boolean(gsxProfSt.has_backup), Boolean(gsxProfSt.has_gatefinder_profile), Boolean(gsxProfSt.is_handcrafted),
-            this._gsxProfileBusyIcao || "",
+            JSON.stringify(data.gsx_offer || {}), Boolean(this._gsxBusy),
             cam.s1, cam.s2, cam.s3, cam.s4, uiS
         ]);
 
@@ -3193,7 +3238,7 @@ class GSXGateFinderPanel extends TemplateElement {
                         '<div style="background:#2B303B;border-radius:' + cardRad + ';padding:' + cardPad + ';max-width:' + cardMaxW + ';width:100%;text-align:center;box-sizing:border-box;">' +
                         '<div style="color:' + (cam.accent || "#38bdf8") + ';font-size:' + hdrFs + ';font-weight:800;letter-spacing:0.9px;margin-bottom:' + mbSm + ';">IN-FLIGHT LOW-POWER STANDBY  |  WHEELS OFF</div>' +
                         '<div style="color:#ffffff;font-size:' + titleFs + ';font-weight:800;line-height:1.25;margin-bottom:' + mbSm + ';">Lido Ground Chart Paused During Flight</div>' +
-                        '<div style="color:#cbd5e1;font-size:' + subFs + ';line-height:1.55;margin-bottom:' + mbLg + ';">Chart rendering is automatically suspended while airborne.<br/>Auto-resumes at Touchdown (Wheels-On) at <strong>' + arrIcaoS + '</strong> (Stand ' + arrGateS + ' | RWY ' + arrRwyS + ').</div>' +
+                        '<div style="color:#cbd5e1;font-size:' + subFs + ';line-height:1.55;margin-bottom:' + mbLg + ';">Chart rendering is automatically suspended while airborne.<br/>Auto-resumes at Touchdown (Wheels-On) at <strong>' + this.escapeHtml(arrIcaoS) + '</strong> (Stand ' + this.escapeHtml(arrGateS) + ' | RWY ' + this.escapeHtml(arrRwyS) + ').</div>' +
                         '<div id="BtnPreviewInflight" style="display:inline-block;background:' + cam.s1 + ';color:#ffffff;font-size:' + btnFs + ';font-weight:800;padding:' + btnPad + ';border-radius:' + btnRad + ';cursor:pointer;user-select:none;touch-action:manipulation;">Preview Chart Now</div>' +
                         '</div>';
                     let btnPrev = standbyOverlay.querySelector("#BtnPreviewInflight");
@@ -3537,7 +3582,7 @@ class GSXGateFinderPanel extends TemplateElement {
                 let chevH = isEfbMode ? 6 : Math.round(6 * padS);
                 let chevMl = isEfbMode ? "5px" : spPx(6);
                 ddBtn.innerHTML =
-                    '<span>' + item.text + '</span>' +
+                    '<span>' + this.escapeHtml(item.text) + '</span>' +
                     '<svg width="' + chevW + '" height="' + chevH + '" viewBox="0 0 10 6" style="flex-shrink:0;margin-left:' + chevMl + ';">' +
                     '<path d="M1 1 L5 5 L9 1" stroke="' + (isEfbMode ? txtCol : "#ffffff") + '" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>' +
                     '</svg>';
@@ -3761,7 +3806,7 @@ class GSXGateFinderPanel extends TemplateElement {
         let infoGapPx = spPx(7);
         let cellCss = isEfbMode
             ? "background:transparent !important;min-height:0 !important;height:auto !important;font-size:13px;font-weight:700;padding:4px 0;text-align:center;justify-content:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"
-            : ("flex:1;color:#ffffff;font-size:" + scPx(12) + ";font-weight:700;line-height:1.25;padding:" + padPx(8) + " " + padPx(10) + ";border-radius:8px;text-align:center;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? "width:100%;" : ""));
+            : ("flex:1;color:#ffffff;font-size:" + scPx(12) + ";font-weight:700;line-height:1.25;padding:" + padPx(8) + " " + padPx(10) + ";border-radius:8px;text-align:center;white-space:normal;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? "width:100%;" : ""));
 
         let row1 = document.createElement("div");
         row1.className = "info-pills-row";
@@ -3881,110 +3926,59 @@ class GSXGateFinderPanel extends TemplateElement {
 
         gateCard.appendChild(row2);
 
-        // Flat GSX Profile Generator strip inside Card 1 (explicit margins, no flex gap in Coherent GT)
-        let aptIcaoClean = String(aptData.icao || "").trim().toUpperCase();
-        if (aptIcaoClean) {
-            let profSt = aptData.gsx_profile_status || {};
-            let profCode = String(profSt.status_code || "none");
-            let profLabel = String(profSt.status_label || "No GSX profile");
-            let hasProfBackup = Boolean(profSt.has_backup);
-            let hasGfProf = Boolean(profSt.has_gatefinder_profile);
-            let isHandcrafted = Boolean(profSt.is_handcrafted);
-            let isProfBusy = Boolean(this._gsxProfileBusyIcao && (this._gsxProfileBusyIcao === aptIcaoClean || this._gsxProfileBusyIcao === "ALL"));
-            let profTextColor = (profCode === "gatefinder" || profCode === "both")
-                ? "#4ADE80"
-                : ((profCode === "custom" || profCode === "handcrafted") ? "#CBD5E1" : "#94A3B8");
-
+        // GSX profile line inside Card 1: only when a profile can be created, or was just created
+        let gsxOffer = (flightData && flightData.gsx_offer) || {};
+        let gsxNext = gsxOffer.next || "";   // one airport at a time: departure, then arrival
+        let gsxDone = gsxOffer.created || [];
+        if (gsxNext || gsxDone.length) {
             let profBox = document.createElement("div");
             profBox.className = "gsx-prof-strip";
             profBox.style.cssText = isEfbMode
                 ? "margin-top:12px;padding:8px 6px 2px 6px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;"
                 : ("margin-top:" + spPx(8) + ";padding:" + padPx(7) + " " + padPx(8) + ";background-color:#15181E;border-radius:8px;box-sizing:border-box;width:100%;");
 
-            let profLbl = document.createElement("div");
-            profLbl.style.cssText = isEfbMode
-                ? ("font-size:11px;font-weight:700;color:" + profTextColor + ";margin-bottom:7px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;")
-                : ("font-size:" + scPx(10.5) + ";font-weight:700;color:" + profTextColor + ";margin-bottom:" + spPx(6) + ";line-height:1.25;text-align:left;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;");
-            profLbl.innerText = profLabel;
-            profBox.appendChild(profLbl);
-
-            let profBtnRow = document.createElement("div");
-            profBtnRow.style.cssText = isEfbMode
-                ? "display:flex;flex-direction:row;justify-content:center;align-items:center;flex-wrap:wrap;"
-                : (stackInfoRows
-                    ? "display:flex;flex-direction:column;width:100%;"
-                    : "display:flex;flex-direction:row;width:100%;");
-
-            let btnGen = document.createElement("div");
-            btnGen.className = "gsx-prof-btn";
-            let genBg = isProfBusy ? "#2B303B" : ((hasGfProf || profCode === "custom" || profCode === "handcrafted") ? "#2B303B" : "#0A86C2");
-            btnGen.style.cssText = isEfbMode
-                ? ("display:inline-block;background-color:" + genBg + ";color:#FFFFFF;font-size:11px;font-weight:700;padding:5px 10px;border-radius:6px;cursor:" + (isProfBusy ? "default" : "pointer") + ";user-select:none;margin-right:" + (hasProfBackup && !isProfBusy ? "6px" : "0") + ";margin-bottom:4px;")
-                : ("flex:1;background-color:" + genBg + ";color:#FFFFFF;font-size:" + scPx(10.5) + ";font-weight:700;line-height:1.2;padding:" + padPx(6) + " " + padPx(8) + ";border-radius:6px;text-align:center;cursor:" + (isProfBusy ? "default" : "pointer") + ";user-select:none;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? ("width:100%;margin-bottom:" + (hasProfBackup && !isProfBusy ? spPx(5) : "0") + ";") : ("margin-right:" + (hasProfBackup && !isProfBusy ? spPx(6) : "0") + ";")));
-            btnGen.innerText = isProfBusy
-                ? "Working..."
-                : (hasGfProf ? "Regenerate GSX" : (profCode === "handcrafted" ? "Force Generate GSX" : "Generate GSX Profile"));
-            if (!isProfBusy) {
-                btnGen.addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    if (isHandcrafted) {
-                        this.showGsxActionConfirmModal(
-                            "ASOBO / MICROSOFT HANDCRAFTED AIRPORT (" + aptIcaoClean + ")",
-                            "<strong>" + aptIcaoClean + "</strong> is a handcrafted Asobo / Microsoft airport.<br/><br/>" +
-                            "Generating a GateFinder GSX profile can conflict with native GSX Pro jetway replacements. Force-generate anyway?",
-                            "Force Generate",
-                            "#0A86C2",
-                            () => {
-                                this.triggerGenerateGsxProfile(aptIcaoClean, false, true);
-                            }
-                        );
-                    } else {
-                        this.triggerGenerateGsxProfile(aptIcaoClean, false, false);
-                    }
-                });
+            let addLine = (text, color) => {
+                let lbl = document.createElement("div");
+                lbl.style.cssText = "font-size:" + (isEfbMode ? "11px" : scPx(10.5)) + ";font-weight:700;color:" + color
+                    + ";margin-bottom:" + (isEfbMode ? "7px" : spPx(6)) + ";line-height:1.3;white-space:normal;";
+                lbl.innerText = text;
+                profBox.appendChild(lbl);
+            };
+            if (gsxDone.length) {
+                // one restart reminder, once there is nothing left to ask
+                addLine("GSX profile created: " + gsxDone.join(" \u00b7 ") + "."
+                    + (gsxNext ? "" : " Restart Couatl from the GSX menu, preferably before departure."), gsxNext ? "#94A3B8" : "#4ADE80");
             }
-            profBtnRow.appendChild(btnGen);
-
-            if (hasProfBackup && !isProfBusy) {
-                let btnRestore = document.createElement("div");
-                btnRestore.className = "gsx-prof-btn";
-                btnRestore.style.cssText = isEfbMode
-                    ? "display:inline-block;background-color:#374151;color:#FFFFFF;font-size:11px;font-weight:700;padding:5px 10px;border-radius:6px;cursor:pointer;user-select:none;margin-bottom:4px;"
-                    : ("flex:1;background-color:#374151;color:#FFFFFF;font-size:" + scPx(10.5) + ";font-weight:700;line-height:1.2;padding:" + padPx(6) + " " + padPx(8) + ";border-radius:6px;text-align:center;cursor:pointer;user-select:none;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;" + (stackInfoRows ? "width:100%;" : ""));
-                btnRestore.innerText = "Restore Original Profile";
-                btnRestore.addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    this.triggerRestoreGsxProfile(aptIcaoClean);
-                });
-                profBtnRow.appendChild(btnRestore);
+            if (gsxNext) {
+                addLine("No GSX profile for " + (gsxOffer.next_phase || "") + " " + gsxNext, "#94A3B8");
+                let busy = Boolean(this._gsxBusy);
+                let btn = document.createElement("div");
+                btn.className = "gsx-prof-btn";
+                btn.style.cssText = "display:block;background-color:" + (busy ? "#2B303B" : "#0A86C2") + ";color:#FFFFFF;font-size:"
+                    + (isEfbMode ? "11px" : scPx(10.5)) + ";font-weight:700;line-height:1.2;padding:" + (isEfbMode ? "6px 10px" : padPx(6) + " " + padPx(8))
+                    + ";border-radius:6px;text-align:center;cursor:" + (busy ? "default" : "pointer") + ";user-select:none;box-sizing:border-box;";
+                btn.innerText = busy ? "Creating..." : "Create GSX Profile";
+                if (!busy) {
+                    btn.addEventListener("click", (e) => {
+                        e.stopPropagation();
+                        this.triggerGsxProfileAction("create_gsx_profiles", gsxNext);
+                    });
+                }
+                profBox.appendChild(btn);
+                if (!busy) {
+                    let later = document.createElement("div");
+                    later.className = "gsx-prof-btn";
+                    later.style.cssText = btn.style.cssText;
+                    later.style.backgroundColor = "#2B303B";
+                    later.style.marginTop = isEfbMode ? "6px" : spPx(5);
+                    later.innerText = "Later";
+                    later.addEventListener("click", (e) => {
+                        e.stopPropagation();
+                        this.triggerGsxProfileAction("later_gsx_profile", gsxNext);
+                    });
+                    profBox.appendChild(later);
+                }
             }
-
-            profBox.appendChild(profBtnRow);
-
-            // Secondary compact flat button: Clear All GateFinder GSX Profiles (leaves 3rd-party & backup untouched)
-            if (!isProfBusy) {
-                let btnClearAll = document.createElement("div");
-                btnClearAll.className = "gsx-prof-btn";
-                btnClearAll.style.cssText = isEfbMode
-                    ? "display:inline-block;background-color:#2B303B;color:#CBD5E1;font-size:10.5px;font-weight:700;padding:4px 10px;border-radius:6px;cursor:pointer;user-select:none;margin-top:4px;"
-                    : ("width:100%;background-color:#2B303B;color:#CBD5E1;font-size:" + scPx(10) + ";font-weight:700;line-height:1.2;padding:" + padPx(5) + " " + padPx(8) + ";border-radius:6px;text-align:center;cursor:pointer;user-select:none;margin-top:" + spPx(5) + ";box-sizing:border-box;white-space:" + (stackInfoRows ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;");
-                btnClearAll.innerText = "Clear All GF GSX Profiles";
-                btnClearAll.addEventListener("click", (e) => {
-                    e.stopPropagation();
-                    this.showGsxActionConfirmModal(
-                        "CLEAR ALL GATEFINDER GSX PROFILES",
-                        "Delete all <strong>gatefinder_*.ini</strong> and <strong>gatefinder_*.py</strong> files from your GSX MSFS folder?<br/><br/>" +
-                        "All third-party GSX profiles and <strong>_GateFinder_Backup</strong> stay untouched.",
-                        "Clear All",
-                        "#374151",
-                        () => {
-                            this.triggerClearAllGsxProfiles();
-                        }
-                    );
-                });
-                profBox.appendChild(btnClearAll);
-            }
-
             gateCard.appendChild(profBox);
         }
 
@@ -4003,8 +3997,8 @@ class GSXGateFinderPanel extends TemplateElement {
         stBanner.id = "LiveStatusBanner";
         stBanner.className = "live-status-pill";
         stBanner.style.cssText = isEfbMode
-            ? "background:transparent !important;min-height:0 !important;color:#38BDF8;font-size:10.5px;font-weight:800;padding:0;text-align:center;justify-content:center;width:100%;margin-bottom:14px;white-space:nowrap;"
-            : ("background-color:#2B303B;color:#ffffff;font-size:" + scPx(11.5) + ";font-weight:700;line-height:1.25;padding:" + padPx(8) + " " + padPx(12) + ";border-radius:8px;text-align:center;margin-bottom:" + spPx(12) + ";white-space:" + (uiS >= 1.4 ? "normal" : "nowrap") + ";overflow:hidden;text-overflow:ellipsis;");
+            ? "background:transparent !important;min-height:0 !important;color:#38BDF8;font-size:10.5px;font-weight:800;padding:0;text-align:center;justify-content:center;width:100%;margin-bottom:14px;white-space:normal;"
+            : ("background-color:#2B303B;color:#ffffff;font-size:" + scPx(11.5) + ";font-weight:700;line-height:1.25;padding:" + padPx(8) + " " + padPx(12) + ";border-radius:8px;text-align:center;margin-bottom:" + spPx(12) + ";white-space:normal;overflow:hidden;text-overflow:ellipsis;");
         routeCard.appendChild(stBanner);
 
         let clearHdrRow = document.createElement("div");
@@ -4125,14 +4119,18 @@ class GSXGateFinderPanel extends TemplateElement {
         let spPx = (v) => (Math.round(v * spS * 10) / 10) + "px";
         let btnClearTwy = this.querySelector("#BtnClearTaxiVia");
         let btnAutoTwy = this.querySelector("#BtnAutoTaxiVia");
+        let isFenixBtn = Boolean(window.IS_FENIX_EFB_APP);
+        let twyBtnH = isFenixBtn ? "42px" : padPx(20);
+        let twyBtnPad = isFenixBtn ? "22px" : padPx(8);
+        let twyBtnFont = isFenixBtn ? "19px" : scPx(9.5);
         if (btnClearTwy) {
-            btnClearTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:" + padPx(20) + ";padding:0 " + padPx(8) + ";margin-right:" + spPx(6) + ";border-radius:4px;font-size:" + scPx(9.5) + ";font-weight:800;cursor:pointer;user-select:none;" +
+            btnClearTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:" + twyBtnH + ";padding:0 " + twyBtnPad + ";margin-right:" + spPx(6) + ";border-radius:4px;font-size:" + twyBtnFont + ";font-weight:800;cursor:pointer;user-select:none;" +
                 (isClearedEmpty
                     ? "background:#065F46;color:#A7F3D0;border:1px solid #10B981;"
                     : "background:#2B303B;color:#CBD5E1;border:1px solid rgba(255,255,255,0.12);");
         }
         if (btnAutoTwy) {
-            btnAutoTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:" + padPx(20) + ";padding:0 " + padPx(8) + ";border-radius:4px;font-size:" + scPx(9.5) + ";font-weight:800;cursor:pointer;user-select:none;" +
+            btnAutoTwy.style.cssText = "display:inline-flex;align-items:center;justify-content:center;height:" + twyBtnH + ";padding:0 " + twyBtnPad + ";border-radius:4px;font-size:" + twyBtnFont + ";font-weight:800;cursor:pointer;user-select:none;" +
                 (!isCustomTwy
                     ? ("background:" + cam.s1 + ";color:#FFFFFF;border:1px solid rgba(255,255,255,0.18);")
                     : "background:#2B303B;color:#CBD5E1;border:1px solid rgba(255,255,255,0.12);");
@@ -4249,200 +4247,29 @@ class GSXGateFinderPanel extends TemplateElement {
         }, 4200);
     }
 
-    showGsxActionConfirmModal(headerTxt, bodyHtml, confirmLabel, confirmBg, onConfirm) {
-        let efb = this.querySelector("#EFBContainer") || this;
-        let modal = this.querySelector("#GsxBackupConfirmModal");
-        if (!modal) {
-            modal = document.createElement("div");
-            modal.id = "GsxBackupConfirmModal";
-            modal.className = "atc-modal-overlay hidden";
-            modal.innerHTML =
-                '<div class="atc-modal-card">' +
-                '<div id="GsxBakModalHeader" class="atc-modal-header"></div>' +
-                '<div id="GsxBakModalText" class="atc-modal-text"></div>' +
-                '<div class="atc-modal-actions">' +
-                '<div id="BtnGsxBakCancel" class="atc-modal-btn" style="background-color:#2B303B;margin-right:8px;">Cancel</div>' +
-                '<div id="BtnGsxBakProceed" class="atc-modal-btn" style="background-color:#0A86C2;">Confirm</div>' +
-                '</div></div>';
-            efb.appendChild(modal);
-        }
-        let hdr = modal.querySelector("#GsxBakModalHeader");
-        let txt = modal.querySelector("#GsxBakModalText");
-        let btnCancel = modal.querySelector("#BtnGsxBakCancel");
-        let btnProceed = modal.querySelector("#BtnGsxBakProceed");
-        if (hdr) hdr.innerText = headerTxt;
-        if (txt) txt.innerHTML = bodyHtml;
-        if (btnProceed) {
-            btnProceed.innerText = confirmLabel || "Confirm";
-            btnProceed.style.backgroundColor = confirmBg || "#0A86C2";
-        }
-        if (btnCancel) {
-            btnCancel.onclick = (e) => {
-                e.stopPropagation();
-                modal.classList.add("hidden");
-            };
-        }
-        if (btnProceed) {
-            btnProceed.onclick = (e) => {
-                e.stopPropagation();
-                modal.classList.add("hidden");
-                if (onConfirm) onConfirm();
-            };
-        }
-        modal.classList.remove("hidden");
-    }
-
-    showGsxBackupConfirmModal(icao, customFiles, onConfirm) {
-        let filesArr = Array.isArray(customFiles) ? customFiles : [];
-        let filesPrev = filesArr.slice(0, 4).join(", ");
-        if (filesArr.length > 4) filesPrev += " (+" + (filesArr.length - 4) + " more)";
-        this.showGsxActionConfirmModal(
-            "EXISTING GSX PROFILE DETECTED (" + icao + ")",
-            "Existing profile files found: <strong>" + filesPrev + "</strong>.<br/><br/>" +
-            "Move them safely into <strong>_GateFinder_Backup\\" + icao + "\\</strong> and generate " +
-            "<strong>gatefinder_" + icao + ".ini + .py</strong>? You can restore them in one click.",
-            "Backup & Generate",
-            "#0A86C2",
-            onConfirm
-        );
-    }
-
-    triggerGenerateGsxProfile(icao, backupExisting, forceHandcrafted) {
-        if (!icao || this._gsxProfileBusyIcao) return;
-        this._gsxProfileBusyIcao = icao;
+    triggerGsxProfileAction(action, icao) {
+        if (this._gsxBusy) return;
+        this._gsxBusy = true;
         this.lastSidebarSig = "";
         if (this.currentData) this.renderData(this.currentData, false);
-        let url = this.getApiBase()
-            + "/api/generate_gsx_profile?icao=" + encodeURIComponent(icao)
-            + "&backup_existing=" + (backupExisting ? "1" : "0")
-            + "&force_handcrafted=" + (forceHandcrafted ? "1" : "0");
-        fetch(url, { cache: "no-store" })
-            .then(r => r.json())
-            .then(res => {
-                this._gsxProfileBusyIcao = "";
-                if (res && res.requires_handcrafted_override) {
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxActionConfirmModal(
-                        "ASOBO / MICROSOFT HANDCRAFTED AIRPORT (" + icao + ")",
-                        "<strong>" + icao + "</strong> is a handcrafted Asobo / Microsoft airport.<br/><br/>" +
-                        "Generating a GateFinder GSX profile can conflict with native GSX Pro jetway replacements. Force-generate anyway?",
-                        "Force Generate",
-                        "#0A86C2",
-                        () => {
-                            this.triggerGenerateGsxProfile(icao, backupExisting, true);
-                        }
-                    );
-                    return;
-                }
-                if (res && res.requires_backup_confirm) {
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxBackupConfirmModal(icao, res.custom_files || [], () => {
-                        this.triggerGenerateGsxProfile(icao, true, Boolean(forceHandcrafted));
-                    });
-                    return;
-                }
-                if (res && res.ok) {
-                    let fd = res.flight_data;
-                    if (fd) {
-                        ["departure", "arrival"].forEach(ph => {
-                            if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
-                                fd[ph].chart_data = this.rawCharts[fd[ph].icao];
-                            }
-                        });
-                        this.currentData = fd;
+        let done = (fd, message) => {
+            this._gsxBusy = false;
+            if (fd) {
+                ["departure", "arrival"].forEach(ph => {
+                    if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
+                        fd[ph].chart_data = this.rawCharts[fd[ph].icao];
                     }
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    let cnt = Number(res.stands_count || 0);
-                    this.showGsxProfileToast("Generated gatefinder_" + icao + ".ini + .py (" + cnt + " stands)", false);
-                } else {
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxProfileToast((res && res.error) ? res.error : "GSX profile generation failed.", true);
-                }
-            })
-            .catch(() => {
-                this._gsxProfileBusyIcao = "";
-                this.lastSidebarSig = "";
-                if (this.currentData) this.renderData(this.currentData, false);
-                this.showGsxProfileToast("Connection error generating GSX profile.", true);
-            });
-    }
-
-    triggerClearAllGsxProfiles() {
-        if (this._gsxProfileBusyIcao) return;
-        this._gsxProfileBusyIcao = "ALL";
-        this.lastSidebarSig = "";
-        if (this.currentData) this.renderData(this.currentData, false);
-        let url = this.getApiBase() + "/api/clear_all_gsx_profiles";
-        fetch(url, { cache: "no-store" })
+                });
+                this.currentData = fd;
+            }
+            this.lastSidebarSig = "";
+            if (this.currentData) this.renderData(this.currentData, false);
+            if (message) this.showGsxProfileToast(message, true);
+        };
+        fetch(this.getApiBase() + "/api/" + action + "?icao=" + encodeURIComponent(icao), { cache: "no-store" })
             .then(r => r.json())
-            .then(res => {
-                this._gsxProfileBusyIcao = "";
-                if (res && res.ok) {
-                    let fd = res.flight_data;
-                    if (fd) {
-                        ["departure", "arrival"].forEach(ph => {
-                            if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
-                                fd[ph].chart_data = this.rawCharts[fd[ph].icao];
-                            }
-                        });
-                        this.currentData = fd;
-                    }
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxProfileToast(String(res.message || "Cleared GateFinder GSX profiles"), false);
-                } else {
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxProfileToast((res && res.error) ? res.error : "Clear GateFinder GSX profiles failed.", true);
-                }
-            })
-            .catch(() => {
-                this._gsxProfileBusyIcao = "";
-                this.lastSidebarSig = "";
-                if (this.currentData) this.renderData(this.currentData, false);
-                this.showGsxProfileToast("Connection error clearing GSX profiles.", true);
-            });
-    }
-
-    triggerRestoreGsxProfile(icao) {
-        if (!icao || this._gsxProfileBusyIcao) return;
-        this._gsxProfileBusyIcao = icao;
-        this.lastSidebarSig = "";
-        if (this.currentData) this.renderData(this.currentData, false);
-        let url = this.getApiBase() + "/api/restore_gsx_profile?icao=" + encodeURIComponent(icao);
-        fetch(url, { cache: "no-store" })
-            .then(r => r.json())
-            .then(res => {
-                this._gsxProfileBusyIcao = "";
-                if (res && res.ok) {
-                    let fd = res.flight_data;
-                    if (fd) {
-                        ["departure", "arrival"].forEach(ph => {
-                            if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
-                                fd[ph].chart_data = this.rawCharts[fd[ph].icao];
-                            }
-                        });
-                        this.currentData = fd;
-                    }
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxProfileToast("Restored original GSX profile for " + icao, false);
-                } else {
-                    this.lastSidebarSig = "";
-                    if (this.currentData) this.renderData(this.currentData, false);
-                    this.showGsxProfileToast((res && res.error) ? res.error : "GSX restore failed.", true);
-                }
-            })
-            .catch(() => {
-                this._gsxProfileBusyIcao = "";
-                this.lastSidebarSig = "";
-                if (this.currentData) this.renderData(this.currentData, false);
-                this.showGsxProfileToast("Connection error restoring GSX profile.", true);
-            });
+            .then(res => done(res && res.flight_data, res && res.errors && res.errors[0]))
+            .catch(() => done(null, "Connection error with GateFinder (GSX profile)."));
     }
 
     showAtcRunwayModal(atcSrc, icao, atcRwy, chosenRwy, onConfirm) {
@@ -4461,7 +4288,7 @@ class GSXGateFinderPanel extends TemplateElement {
         let srcName = atcSrc || "AI ATC";
         hdr.innerText = srcName.toUpperCase() + "  |  " + icao;
         hdr.style.color = cam.accent || "#38bdf8";
-        txt.innerHTML = "ATC active runway is <strong>RWY " + atcRwy + "</strong>. Switch to <strong>RWY " + chosenRwy + "</strong>?";
+        txt.innerHTML = "ATC active runway is <strong>RWY " + this.escapeHtml(atcRwy) + "</strong>. Switch to <strong>RWY " + this.escapeHtml(chosenRwy) + "</strong>?";
 
         btnKeep.innerText = "Keep RWY " + atcRwy;
         btnKeep.style.backgroundColor = cam.s1;
@@ -4510,8 +4337,8 @@ class GSXGateFinderPanel extends TemplateElement {
             hdr.innerText = "MSFS LIVE STAND  |  " + icao;
             hdr.style.color = cam.accent || "#38bdf8";
             txt.innerHTML =
-                "Parked at <strong>Stand " + liveStand + "</strong> in MSFS (GateFinder is set to <strong>Stand " + curGate + "</strong>).<br/><br/>" +
-                "Switch to <strong>Stand " + liveStand + "</strong>?";
+                "Parked at <strong>Stand " + this.escapeHtml(liveStand) + "</strong> in MSFS (GateFinder is set to <strong>Stand " + this.escapeHtml(curGate) + "</strong>).<br/><br/>" +
+                "Switch to <strong>Stand " + this.escapeHtml(liveStand) + "</strong>?";
             btnKeep.innerText = "Use Stand " + liveStand;
             btnKeep.style.backgroundColor = cam.s1;
             btnStay.innerText = "Keep Stand " + curGate;
@@ -5062,6 +4889,7 @@ class GSXGateFinderPanel extends TemplateElement {
     }
 
     fitTerminalView() {
+        this._viewAdjusted = false;
         this.viewMode = "terminal";
         this.followAircraft = false;
         this.headingUp = false;
@@ -5081,6 +4909,7 @@ class GSXGateFinderPanel extends TemplateElement {
     }
 
     fitRouteView() {
+        this._viewAdjusted = false;
         this.viewMode = "route";
         this.followAircraft = false;
         this.headingUp = false;
@@ -5550,6 +5379,7 @@ class GSXGateFinderPanel extends TemplateElement {
         // 5. Neighboring Stands (Authentic Lido AMM Oriented Pentagonal / Triangular-Nose Stand Tags)
         this.standHitboxes = [];
         this.rwyHitboxes = [];
+        this.twyHitboxes = [];
         let gxPin = null, gyPin = null;
         if (apt.lat != null && apt.lon != null) {
             [gxPin, gyPin] = toXY(parseFloat(apt.lat), parseFloat(apt.lon));
@@ -5873,6 +5703,10 @@ class GSXGateFinderPanel extends TemplateElement {
                 let bItem = visTwyBadges[bIdx];
                 let lbl = bItem.lbl;
                 let mx = bItem.mx, my = bItem.my;
+                if (isCustomTwyMode && this._pickedBadges && this._pickedBadges[lbl.xM + "," + lbl.yM] &&
+                    customViaList.indexOf(bItem.refNorm) !== -1) {
+                    selectedBadgeSet[bIdx] = true;
+                }
                 let rw = Math.round(lbl.halfW * uiSc);
                 let isSelTwy = Boolean(selectedBadgeSet[bIdx]);
                 let isUnusedTwy = Boolean(unusedBadgeSet[bIdx]);
@@ -5896,7 +5730,8 @@ class GSXGateFinderPanel extends TemplateElement {
                 this.twyHitboxes.push({
                     x0: mx - rw - pad, y0: my - hBox - pad,
                     x1: mx + rw - pad, y1: my + hBox - pad,
-                    ref: lbl.ref
+                    ref: lbl.ref,
+                    key: lbl.xM + "," + lbl.yM
                 });
             }
         }

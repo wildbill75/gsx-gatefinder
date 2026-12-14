@@ -616,37 +616,21 @@ class SettingsView(ctk.CTkFrame):
             self.si_api_key_entry.insert(0, saved_si_key)
         Tooltip(self.si_api_key_entry, "Automatically detected from your local SayIntentions.AI installation (%LOCALAPPDATA%\\SayIntentionsAI\\flight.json). You may also edit it manually.")
 
-        # Row 2: Automatic GSX Profile Generator (Batch for Default Airports)
-        lbl_gsx_gen = ctk.CTkLabel(c2, text="GSX Profile Generator:", font=ctk.CTkFont(size=13, weight="bold"), text_color="#E2E8F0")
-        lbl_gsx_gen.grid(row=2, column=0, sticky="w", pady=(6, 1))
-        Tooltip(lbl_gsx_gen, "Generates paired gatefinder_<ICAO>.ini and gatefinder_<ICAO>.py profiles for default airports. Strictly skips any airport that already has a custom .ini or .py profile.")
 
-        gsx_batch_col = ctk.CTkFrame(c2, fg_color="transparent")
-        gsx_batch_col.grid(row=2, column=1, sticky="ew", padx=(10, 0), pady=(6, 1))
+        # ==================================================================
+        # CARD: GSX PROFILE GENERATOR
+        # ==================================================================
+        c_gsx = _make_section_card("GSX PROFILES", subtitle_text="Airline codes for airports without a profile")
+
+        gsx_batch_col = ctk.CTkFrame(c_gsx, fg_color="transparent")
+        gsx_batch_col.grid(row=0, column=0, columnspan=2, sticky="w", pady=1)
 
         gsx_batch_row = ctk.CTkFrame(gsx_batch_col, fg_color="transparent")
         gsx_batch_row.pack(fill="x", anchor="w")
 
-        self.btn_batch_gsx = ctk.CTkButton(
-            gsx_batch_row,
-            text="Batch Generate Default GSX Profiles",
-            width=235,
-            height=26,
-            corner_radius=6,
-            fg_color="#578DA8",
-            hover_color="#4A6C7D",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self.start_batch_gsx_profiles
-        )
-        self.btn_batch_gsx.pack(side="left")
-        self._primary_btns.append(self.btn_batch_gsx)
-        Tooltip(self.btn_batch_gsx, "Generates realistic gatefinder_<ICAO>.ini and .py profiles across standard default airports while skipping Asobo/Microsoft handcrafted airports and existing custom profiles.")
-
         self.btn_clear_gf_gsx = ctk.CTkButton(
             gsx_batch_row,
-            text="Clear All GF GSX Profiles",
+            text="Remove GateFinder Profiles",
             width=176,
             height=26,
             corner_radius=6,
@@ -657,42 +641,12 @@ class SettingsView(ctk.CTkFrame):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self.clear_all_gatefinder_gsx_profiles_ui
         )
-        self.btn_clear_gf_gsx.pack(side="left", padx=(8, 0))
-        Tooltip(self.btn_clear_gf_gsx, "Deletes only gatefinder_*.ini and gatefinder_*.py files in your GSX MSFS folder. Leaves all third-party profiles and _GateFinder_Backup untouched.")
-
-        self.btn_batch_gsx_cancel = ctk.CTkButton(
-            gsx_batch_row,
-            text="Cancel",
-            width=66,
-            height=26,
-            corner_radius=6,
-            fg_color="#374151",
-            hover_color="#4B5563",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self.cancel_batch_gsx_profiles
-        )
-
-        self.batch_gsx_progress = ctk.CTkProgressBar(
-            gsx_batch_col,
-            width=419,
-            height=6,
-            corner_radius=3,
-            fg_color="#2B303B",
-            progress_color="#578DA8"
-        )
-        self.batch_gsx_progress.set(0.0)
+        self.btn_clear_gf_gsx.pack(side="left")
+        Tooltip(self.btn_clear_gf_gsx, "Removes the files GateFinder created in your GSX folder and restores any original it had set aside. Profiles you installed stay untouched.")
 
         self.lbl_batch_gsx_status = ctk.CTkLabel(
-            gsx_batch_col,
-            text="Skips Asobo/Microsoft handcrafted airports and existing third-party .ini/.py profiles.",
-            font=ctk.CTkFont(size=11),
-            text_color="#94A3B8",
-            anchor="w"
+            gsx_batch_col, text="", font=ctk.CTkFont(size=11), text_color="#94A3B8", anchor="w", justify="left"
         )
-        self.lbl_batch_gsx_status.pack(anchor="w", pady=(3, 0))
-        self.after(150, self._poll_batch_gsx_progress)
 
         # ==================================================================
         # CARD 3: PERFORMANCE & SYSTEM
@@ -706,7 +660,8 @@ class SettingsView(ctk.CTkFrame):
         def _build_web_efb_hdr_btns(hdr_parent):
             def _open_web_efb():
                 import webbrowser
-                webbrowser.open(web_efb_url)
+                # On this PC use the loopback address: it works whatever the LAN address, VPN or firewall
+                webbrowser.open("http://127.0.0.1:8420/")
 
             btn_open_web = ctk.CTkButton(
                 hdr_parent, text="Open Web EFB", width=112, height=26, corner_radius=6,
@@ -717,7 +672,7 @@ class SettingsView(ctk.CTkFrame):
             )
             btn_open_web.pack(side="right", padx=(6, 0))
             self._primary_btns.append(btn_open_web)
-            Tooltip(btn_open_web, f"Open the Live Web EFB ({web_efb_url}) in your browser. Open this exact URL on any 2nd PC, iPad, or tablet on your local network.")
+            Tooltip(btn_open_web, f"Open the Live Web EFB in this PC's browser. On a 2nd PC, iPad or tablet on your local network, use {web_efb_url}")
 
             btn_copy_web = ctk.CTkButton(
                 hdr_parent, text="Copy URL", width=84, height=26, corner_radius=6,
@@ -1317,28 +1272,13 @@ class SettingsView(ctk.CTkFrame):
         except Exception:
             pass
 
-    def start_batch_gsx_profiles(self):
-        if not self.backend or not hasattr(self.backend, "start_batch_generate_gsx_profiles"):
-            return
-        self.save_settings_silent()
-        st = self.backend.start_batch_generate_gsx_profiles()
-        self._apply_batch_gsx_ui_state(st)
-        self.after(200, self._poll_batch_gsx_progress)
-
-    def cancel_batch_gsx_profiles(self):
-        if not self.backend or not hasattr(self.backend, "cancel_batch_gsx_generation"):
-            return
-        st = self.backend.cancel_batch_gsx_generation()
-        self._apply_batch_gsx_ui_state(st)
-
     def clear_all_gatefinder_gsx_profiles_ui(self):
         if not self.backend or not hasattr(self.backend, "clear_all_gatefinder_gsx_profiles"):
             return
         ans = messagebox.askyesno(
-            "Clear All GateFinder GSX Profiles?",
-            "This will delete all gatefinder_*.ini and gatefinder_*.py files from your GSX MSFS profiles folder.\n\n"
-            "All third-party GSX profiles and your _GateFinder_Backup folder will remain completely untouched.\n\n"
-            "Do you want to proceed?"
+            "Remove GateFinder Profiles?",
+            "Removes the files GateFinder created in your GSX folder and restores any original it had set aside.\n\n"
+            "Profiles you installed stay untouched."
         )
         if not ans:
             return
@@ -1348,57 +1288,9 @@ class SettingsView(ctk.CTkFrame):
             msg = str(res.get("message") or "Removed 0 GateFinder GSX files")
             col = "#4ADE80" if res.get("ok") else "#F87171"
             self.lbl_batch_gsx_status.configure(text=msg, text_color=col)
-            if self.batch_gsx_progress.winfo_ismapped():
-                self.batch_gsx_progress.pack_forget()
         except Exception as e:
             self.lbl_batch_gsx_status.configure(text=f"Error: {e}", text_color="#F87171")
-
-    def _apply_batch_gsx_ui_state(self, st):
-        if not isinstance(st, dict):
-            return
-        running = bool(st.get("running"))
-        done = int(st.get("done") or 0)
-        total = int(st.get("total") or 0)
-        msg = str(st.get("message") or "").strip()
-        try:
-            if running:
-                self.btn_batch_gsx.configure(state="disabled", text="Generating Default Profiles...")
-                if not self.btn_batch_gsx_cancel.winfo_ismapped():
-                    self.btn_batch_gsx_cancel.pack(side="left", padx=(8, 0))
-                if not self.batch_gsx_progress.winfo_ismapped():
-                    self.batch_gsx_progress.pack(anchor="w", pady=(5, 0), before=self.lbl_batch_gsx_status)
-                pct = (float(done) / float(total)) if total > 0 else 0.0
-                self.batch_gsx_progress.set(max(0.0, min(1.0, pct)))
-                self.lbl_batch_gsx_status.configure(text=msg or f"Generating... ({done}/{total})", text_color="#E2E8F0")
-            else:
-                self.btn_batch_gsx.configure(state="normal", text="Batch Generate Default GSX Profiles")
-                if self.btn_batch_gsx_cancel.winfo_ismapped():
-                    self.btn_batch_gsx_cancel.pack_forget()
-                if total > 0 and done >= total:
-                    if not self.batch_gsx_progress.winfo_ismapped():
-                        self.batch_gsx_progress.pack(anchor="w", pady=(5, 0), before=self.lbl_batch_gsx_status)
-                    self.batch_gsx_progress.set(1.0)
-                elif self.batch_gsx_progress.winfo_ismapped():
-                    self.batch_gsx_progress.pack_forget()
-                if msg:
-                    col = "#4ADE80" if not st.get("cancelled") else "#94A3B8"
-                    self.lbl_batch_gsx_status.configure(text=msg, text_color=col)
-        except Exception:
-            pass
-
-    def _poll_batch_gsx_progress(self):
-        try:
-            if not self.winfo_exists():
-                return
-            if not self.backend or not hasattr(self.backend, "get_batch_gsx_status"):
-                return
-            st = self.backend.get_batch_gsx_status()
-            if st.get("running") or st.get("finished_ts", 0) > 0:
-                self._apply_batch_gsx_ui_state(st)
-            if st.get("running"):
-                self.after(250, self._poll_batch_gsx_progress)
-        except Exception:
-            pass
+        self.lbl_batch_gsx_status.pack(anchor="w", pady=(3, 0))
 
     def run_uninstall(self):
         ans = messagebox.askyesno(
@@ -5375,6 +5267,29 @@ class GUIApp(ctk.CTk):
             self._last_ofp_poll_time = now_ts
             self._poll_simbrief_for_new_ofp(engine_cut_trigger=False)
 
+    def _run_recurring(self, name, job):
+        """
+        Runs a repeating background check on one long-lived thread per `name`.
+        Each new thread that calls into Tk leaves a Windows Event handle behind for as long as the
+        process lives, so these checks must not start a thread of their own every time.
+        """
+        import queue
+        import threading
+        jobs = self.__dict__.setdefault("_recurring_jobs", {})
+        q = jobs.get(name)
+        if q is None:
+            q = jobs[name] = queue.Queue()
+
+            def _serve():
+                while True:
+                    try:
+                        q.get()()
+                    except Exception as e:
+                        print(f"[GUI] background check '{name}' failed: {e}")
+
+            threading.Thread(target=_serve, name=f"gf-{name}", daemon=True).start()
+        q.put(job)
+
     def check_sync_loop(self):
         next_delay_ms = 200
         _t_loop_start = time.perf_counter()
@@ -5419,6 +5334,7 @@ class GUIApp(ctk.CTk):
             if fd:
                 if force_gui_sync:
                     self.last_flight_data = fd
+                self._update_sidebar_gsx_profile_strip(fd.get("gsx_offer"))
                 u_ac = fd.get("user_aircraft") or {}
 
                 # Auto-switch tab to Arrival immediately when Wheels-Off (is_airborne == True)
@@ -5558,8 +5474,7 @@ class GUIApp(ctk.CTk):
                         except Exception:
                             self._mismatch_check_in_progress = False
 
-                    import threading
-                    threading.Thread(target=_bg_check_mismatch, daemon=True).start()
+                    self._run_recurring("mismatch", _bg_check_mismatch)
 
                 # Live MSFS Parked Stand Monitor: if aircraft is parked on the ground at a stand different from dep['gate']
                 # (and AI ATC has not already overridden the departure stand), auto-sync GateFinder to the live stand!
@@ -5701,8 +5616,7 @@ class GUIApp(ctk.CTk):
                         except Exception:
                             self._mismatch_check_in_progress = False
 
-                    import threading
-                    threading.Thread(target=_bg_check_no_ofp, daemon=True).start()
+                    self._run_recurring("mismatch", _bg_check_no_ofp)
         except Exception as e:
             print(f"[GUI] check_sync_loop recovered from error: {e}")
         finally:
@@ -5824,7 +5738,7 @@ class GUIApp(ctk.CTk):
                     self._sb_gsx_tip.text = tip_gsx
                     self._sb_gsx_pill.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(0, 0))
 
-        self._update_sidebar_gsx_profile_strip(airport_data)
+        self._update_sidebar_gsx_profile_strip()
 
     def _on_root_configure(self, event=None):
         if event is not None and event.widget != self:
@@ -6185,18 +6099,22 @@ class GUIApp(ctk.CTk):
                     ":WAITLOCK\r\n"
                     "set /a TRIES+=1\r\n"
                     "copy /Y \"%SRC%\\GateFinder.exe\" \"%DST%\\%EXE%\" >nul 2>&1\r\n"
-                    "if errorlevel 1 (\r\n"
-                    "    if %TRIES% LSS 45 (\r\n"
-                    "        ping 127.0.0.1 -n 2 >nul\r\n"
-                    "        goto WAITLOCK\r\n"
-                    "    )\r\n"
-                    ")\r\n"
-                    "robocopy \"%SRC%\" \"%DST%\" /E /XF settings.json last_flight_session.json GateFinder.exe >nul 2>&1\r\n"
+                    "if not errorlevel 1 goto SWAPPED\r\n"
+                    # Exe still locked: after 45 tries relaunch the old version, copy nothing else
+                    "if %TRIES% GEQ 45 goto RELAUNCH\r\n"
+                    "ping 127.0.0.1 -n 2 >nul\r\n"
+                    "goto WAITLOCK\r\n"
+                    ":SWAPPED\r\n"
+                    # The user's own chart cache is kept; the packaged one only seeds a missing cache
+                    "set \"KEEP=\"\r\n"
+                    "if exist \"%DST%\\taxi_charts_cache.json\" set \"KEEP=taxi_charts_cache.json\"\r\n"
+                    "robocopy \"%SRC%\" \"%DST%\" /E /XF settings.json last_flight_session.json GateFinder.exe %KEEP% >nul 2>&1\r\n"
+                    ":RELAUNCH\r\n"
                     "start \"\" /D \"%DST%\" \"%DST%\\%EXE%\"\r\n"
                     "start /b \"\" cmd /c \"ping 127.0.0.1 -n 3 >nul & rmdir /S /Q \"\"%~dp0\"\"\"\r\n"
                     "exit /b 0\r\n"
                 )
-                with open(bat_path, "w", encoding="utf-8") as bf:
+                with open(bat_path, "w", encoding="utf-8", newline="") as bf:  # the script already holds CRLF
                     bf.write(bat_content)
 
                 def _launch_swap_and_exit():
@@ -6390,7 +6308,7 @@ class GUIApp(ctk.CTk):
                 raw_al = str(getattr(self, "_raw_strip_al_txt", "") or lbl_al.cget("text") or "").strip()
                 al_disp = f"   {raw_al}   " if tier == "normal" else f" {raw_al} "
                 lbl_al.configure(text=al_disp, height=pill_h, font=self._get_cached_bold_font(al_sz), padx=al_padx, pady=pill_pady)
-                if lbl_al.winfo_ismapped():
+                if lbl_al.winfo_manager():
                     lbl_al.pack_configure(padx=(0, gap_px))
             if lbl_ac and lbl_ac.winfo_exists():
                 raw_ac = str(getattr(self, "_raw_strip_ac_txt", "") or lbl_ac.cget("text") or "").strip()
@@ -6401,12 +6319,12 @@ class GUIApp(ctk.CTk):
                 raw_cs = str(getattr(self, "_raw_strip_cs_txt", "") or lbl_cs.cget("text") or "").strip()
                 cs_disp = (f"  {raw_cs}  " if tier == "normal" else f" {raw_cs} ") if raw_cs else ""
                 lbl_cs.configure(text=cs_disp, height=pill_h, font=self._get_cached_bold_font(sub_sz), padx=sub_padx, pady=pill_pady)
-                if lbl_cs.winfo_ismapped():
+                if lbl_cs.winfo_manager():
                     lbl_cs.pack_configure(padx=(0, gap_px))
 
             if lbl_logo and lbl_logo.winfo_exists() and lbl_al and lbl_al.winfo_exists():
                 has_img = getattr(lbl_logo, "_image", None) is not None or bool(lbl_logo.cget("image"))
-                if show_logo and has_img and lbl_al.winfo_ismapped():
+                if show_logo and has_img and lbl_al.winfo_manager():
                     lbl_logo.configure(height=pill_h)
                     lbl_logo.pack(side="left", padx=(0, gap_px), before=lbl_al)
                 else:
@@ -6414,7 +6332,7 @@ class GUIApp(ctk.CTk):
 
             if lbl_reg and lbl_reg.winfo_exists() and lbl_ac and lbl_ac.winfo_exists():
                 has_reg_txt = bool(str(lbl_reg.cget("text") or "").strip())
-                if show_reg and has_reg_txt and lbl_ac.winfo_ismapped():
+                if show_reg and has_reg_txt and lbl_ac.winfo_manager():
                     lbl_reg.configure(height=pill_h, font=self._get_cached_bold_font(sub_sz), padx=sub_padx, pady=pill_pady)
                     lbl_reg.pack(side="left", padx=(0, gap_px), before=lbl_ac)
                 else:
@@ -8553,7 +8471,6 @@ class GUIApp(ctk.CTk):
         cur_ofp_id = str(self.last_flight_data.get("ofp_id") or "")
         self._ofp_check_in_progress = True
 
-        import threading
         def _bg_peek():
             try:
                 peek = self.backend.peek_latest_simbrief_ofp(username)
@@ -8579,7 +8496,7 @@ class GUIApp(ctk.CTk):
             except Exception:
                 self._ofp_check_in_progress = False
 
-        threading.Thread(target=_bg_peek, daemon=True).start()
+        self._run_recurring("ofp", _bg_peek)
 
     def _show_new_ofp_turnaround_modal(self, peek):
         if getattr(self, "_ofp_modal_open", False):
@@ -9665,7 +9582,9 @@ class GUIApp(ctk.CTk):
             text="No GSX profile",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#94A3B8",
-            anchor="w"
+            anchor="w",
+            justify="left",
+            wraplength=230
         )
         self._sb_gsx_prof_status_lbl.pack(fill="x", padx=10, pady=(7, 5))
 
@@ -9674,38 +9593,35 @@ class GUIApp(ctk.CTk):
 
         self._btn_sb_gen_gsx = ctk.CTkButton(
             self._sb_gsx_prof_btns_row,
-            text="Generate GSX Profile",
+            text="Create GSX Profile",
+            height=26,
+            corner_radius=6,
+            fg_color="#0A86C2",
+            hover_color="#0973A8",
+            border_width=0,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._on_click_create_gsx_profiles
+        )
+        self._btn_sb_gen_gsx.pack(side="left", fill="x", expand=True)
+        Tooltip(self._btn_sb_gen_gsx, "Writes the airlines of each stand into a new GSX profile. Everything else stays automatic.")
+
+        self._btn_sb_later_gsx = ctk.CTkButton(
+            self._sb_gsx_prof_btns_row,
+            text="Later",
+            width=56,
             height=26,
             corner_radius=6,
             fg_color="#2B303B",
             hover_color="#383E4C",
             border_width=0,
-            text_color="#FFFFFF",
+            text_color="#E2E8F0",
             font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_click_generate_gsx_profile
+            command=self._on_click_later_gsx_profile
         )
-        self._btn_sb_gen_gsx.pack(side="left", fill="x", expand=True)
-        self._sb_gen_gsx_tip = Tooltip(
-            self._btn_sb_gen_gsx,
-            "Generate paired gatefinder_<ICAO>.ini and .py GSX profile with real gate names, terminals, airlines and safe wingspans."
-        )
-
-        self._btn_sb_restore_gsx = ctk.CTkButton(
-            self._sb_gsx_prof_btns_row,
-            text="Restore Original Profile",
-            height=26,
-            corner_radius=6,
-            fg_color="#374151",
-            hover_color="#4B5563",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_click_restore_gsx_profile
-        )
-        self._sb_restore_gsx_tip = Tooltip(
-            self._btn_sb_restore_gsx,
-            "Delete GateFinder's generated .ini/.py and restore your original backed-up GSX profile."
-        )
+        self._btn_sb_later_gsx.pack(side="right", padx=(4, 0))
+        Tooltip(self._btn_sb_later_gsx, "Not now. GateFinder asks again the next time it starts.")
+        self._sb_gsx_prof_box.pack_forget()
 
         # Card 2: ATC Taxi Clearance & Flight Status Card (Borderless, hugs content height)
         route_card = ctk.CTkFrame(sidebar, fg_color="#1B1E24", corner_radius=12, border_width=0)
@@ -9808,7 +9724,7 @@ class GUIApp(ctk.CTk):
                         self._sb_city_lbl.pack_configure(pady=(0, 6))
                     self._sb_gate_pill_lbl.pack_configure(pady=(2, 8))
                     self._sb_pills_grid.pack_configure(pady=(0, 6))
-                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_exists():
+                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_manager():
                         self._sb_gsx_prof_box.pack_configure(pady=(0, 8))
                     self._sb_clearance_hdr_row.pack_configure(pady=(8, 6))
                     self.clearance_pills_frame.pack_configure(pady=(0, 8))
@@ -9821,7 +9737,7 @@ class GUIApp(ctk.CTk):
                         self._sb_city_lbl.pack_configure(pady=(0, 14))
                     self._sb_gate_pill_lbl.pack_configure(pady=(4, 18))
                     self._sb_pills_grid.pack_configure(pady=(0, 10))
-                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_exists():
+                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_manager():
                         self._sb_gsx_prof_box.pack_configure(pady=(0, 12))
                     self._sb_clearance_hdr_row.pack_configure(pady=(12, 8))
                     self.clearance_pills_frame.pack_configure(pady=(0, 12))
@@ -9836,383 +9752,76 @@ class GUIApp(ctk.CTk):
         apt = lfd.get(self.active_phase) or {}
         return str(apt.get("icao") or "").strip().upper()
 
-    def _update_sidebar_gsx_profile_strip(self, airport_data=None):
+    def _update_sidebar_gsx_profile_strip(self, offer=None):
+        """Shows the GSX line only when a profile can be created, or was just created."""
         try:
             box = getattr(self, "_sb_gsx_prof_box", None)
             if not box or not box.winfo_exists():
                 return
-            apt = airport_data if isinstance(airport_data, dict) else ((getattr(self, "last_flight_data", None) or {}).get(self.active_phase) or {})
-            icao = str(apt.get("icao") or "").strip().upper()
-            st = apt.get("gsx_profile_status")
-            if not isinstance(st, dict) or str(st.get("icao") or "").upper() != icao:
-                st = self.backend.get_gsx_profile_status(icao) if (icao and self.backend) else {}
-
-            busy_icao = getattr(self, "_gsx_gen_busy_icao", "")
-            is_busy = bool(busy_icao and busy_icao == icao)
-            status_code = str(st.get("status_code") or "none")
-            status_label = str(st.get("status_label") or "No GSX profile")
-            has_backup = bool(st.get("has_backup"))
-            has_gf = bool(st.get("has_gatefinder_profile"))
-            is_handcrafted = bool(st.get("is_handcrafted"))
-            custom_files = tuple(st.get("custom_files") or ())
-            backup_files = tuple(st.get("backup_files") or ())
-
-            override_msg = getattr(self, "_gsx_prof_feedback_msg", None)
-            if override_msg and override_msg[0] == icao and time.time() < override_msg[3]:
-                disp_txt = override_msg[1]
-                disp_col = override_msg[2]
-            else:
-                disp_txt = status_label
-                if status_code in ("gatefinder", "both"):
-                    disp_col = "#4ADE80"
-                elif status_code in ("custom", "handcrafted"):
-                    disp_col = "#CBD5E1"
-                else:
-                    disp_col = "#94A3B8"
-
-            sig = (icao, status_code, disp_txt, disp_col, has_backup, has_gf, is_handcrafted, is_busy, custom_files, backup_files)
+            if offer is None:
+                offer = (getattr(self, "last_flight_data", None) or {}).get("gsx_offer")
+            offer = offer or {}
+            todo = offer.get("next") or ""  # one airport at a time: departure, then arrival
+            phase = offer.get("next_phase") or ""
+            done = offer.get("created") or []
+            error = getattr(self, "_gsx_create_error", "")
+            sig = (todo, phase, tuple(done), error)
             if getattr(self, "_last_sb_gsx_prof_sig", None) == sig:
                 return
             self._last_sb_gsx_prof_sig = sig
 
-            self._sb_gsx_prof_status_lbl.configure(text=disp_txt, text_color=disp_col)
-
-            if is_busy:
-                self._btn_sb_gen_gsx.configure(state="disabled", text="Generating...", fg_color="#2B303B")
-            else:
-                if has_gf:
-                    gen_txt = "Regenerate GSX"
-                elif status_code == "handcrafted":
-                    gen_txt = "Force Generate GSX"
-                else:
-                    gen_txt = "Generate GSX Profile"
-                gen_bg = "#2B303B" if (has_gf or status_code in ("custom", "handcrafted")) else "#0A86C2"
-                gen_hv = "#383E4C" if (has_gf or status_code in ("custom", "handcrafted")) else "#086B9C"
-                self._btn_sb_gen_gsx.configure(
-                    state="normal" if icao else "disabled",
-                    text=gen_txt,
-                    fg_color=gen_bg,
-                    hover_color=gen_hv
-                )
-
-            if has_backup and not is_busy:
-                self._btn_sb_restore_gsx.configure(state="normal")
-                if not self._btn_sb_restore_gsx.winfo_ismapped():
-                    self._btn_sb_restore_gsx.pack(side="left", fill="x", expand=True, padx=(6, 0))
-            else:
-                if self._btn_sb_restore_gsx.winfo_ismapped():
-                    self._btn_sb_restore_gsx.pack_forget()
-
-            if status_code == "handcrafted":
-                self._sb_gen_gsx_tip.text = (
-                    f"{icao} is an Asobo / Microsoft handcrafted airport (skipped by default so GSX Pro native jetway replacements work cleanly). "
-                    f"Click only if you deliberately want to force-generate a GateFinder profile."
-                )
-            elif custom_files:
-                self._sb_gen_gsx_tip.text = (
-                    f"Existing custom GSX files detected for {icao}: {', '.join(custom_files)}. "
-                    f"You will be asked to back them up safely to _GateFinder_Backup\\{icao}\\ before generating."
-                )
-            else:
-                self._sb_gen_gsx_tip.text = (
-                    f"Generate paired gatefinder_{icao}.ini and gatefinder_{icao}.py with real gate names, terminals, airlines and safe wingspans."
-                )
-            if backup_files:
-                self._sb_restore_gsx_tip.text = (
-                    f"Delete gatefinder_{icao}.ini/.py and restore original files: {', '.join(backup_files)}."
-                )
+            lines = []
+            if done:
+                made = f"GSX profile created: {' \u00b7 '.join(done)}."
+                if not todo:  # one reminder, once there is nothing left to ask
+                    made += " Restart Couatl from the GSX menu, preferably before departure."
+                lines.append(made)
+            if todo:
+                lines.append(f"No GSX profile for {phase} {todo}")
+            if error:
+                lines.append(error)
+            if not lines:
+                box.pack_forget()
+                return
+            colour = "#F87171" if error else ("#4ADE80" if done and not todo else "#94A3B8")
+            self._gsx_next_icao = todo
+            self._sb_gsx_prof_status_lbl.configure(text="\n".join(lines), text_color=colour)
+            if todo:
+                if not self._sb_gsx_prof_btns_row.winfo_manager():
+                    self._sb_gsx_prof_btns_row.pack(fill="x", padx=10, pady=(0, 8))
+                self._btn_sb_gen_gsx.configure(state="normal", text="Create GSX Profile")
+            elif self._sb_gsx_prof_btns_row.winfo_manager():
+                self._sb_gsx_prof_btns_row.pack_forget()
+            if not box.winfo_manager():
+                box.pack(fill="x", padx=14, pady=(0, 12))
         except Exception:
             pass
 
-    def _show_gsx_backup_confirm_dialog(self, icao, custom_files, on_confirm):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title(f"Backup Existing GSX Profile ({icao})")
-        dlg.configure(fg_color="#161920")
-        dlg.resizable(False, False)
-        dlg.transient(self)
-        dlg.grab_set()
-
-        w, h = 460, 260
-        try:
-            self.update_idletasks()
-            px = self.winfo_rootx() + (self.winfo_width() - w) // 2
-            py = self.winfo_rooty() + (self.winfo_height() - h) // 2
-            dlg.geometry(f"{w}x{h}+{max(40, px)}+{max(40, py)}")
-        except Exception:
-            dlg.geometry(f"{w}x{h}")
-
-        card = ctk.CTkFrame(dlg, fg_color="#1B1E24", corner_radius=10, border_width=0)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
-
-        ctk.CTkLabel(
-            card,
-            text=f"EXISTING GSX PROFILE DETECTED ({icao})",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color="#38BDF8",
-            anchor="w"
-        ).pack(fill="x", padx=16, pady=(14, 8))
-
-        files_preview = ", ".join(custom_files[:4])
-        if len(custom_files) > 4:
-            files_preview += f" (+{len(custom_files) - 4} more)"
-
-        body_txt = (
-            f"Found existing profile files for {icao}:\n"
-            f"{files_preview}\n\n"
-            f"GateFinder will safely move these .ini and .py files into:\n"
-            f"_GateFinder_Backup\\{icao}\\\n"
-            f"before creating gatefinder_{icao}.ini and gatefinder_{icao}.py.\n"
-            f"You can restore them in one click at any time."
-        )
-        ctk.CTkLabel(
-            card,
-            text=body_txt,
-            font=ctk.CTkFont(size=12),
-            text_color="#E2E8F0",
-            justify="left",
-            anchor="w",
-            wraplength=395
-        ).pack(fill="x", padx=16, pady=(0, 14))
-
-        btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.pack(fill="x", padx=16, pady=(0, 14))
-
-        def _do_cancel():
-            try:
-                dlg.destroy()
-            except Exception:
-                pass
-
-        def _do_confirm():
-            try:
-                dlg.destroy()
-            except Exception:
-                pass
-            if on_confirm:
-                on_confirm()
-
-        ctk.CTkButton(
-            btn_row,
-            text="Cancel",
-            height=30,
-            corner_radius=6,
-            fg_color="#2B303B",
-            hover_color="#383E4C",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=_do_cancel
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-        ctk.CTkButton(
-            btn_row,
-            text="Backup & Generate",
-            height=30,
-            corner_radius=6,
-            fg_color="#0A86C2",
-            hover_color="#086B9C",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=_do_confirm
-        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
-
-    def _show_gsx_handcrafted_confirm_dialog(self, icao, on_confirm):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title(f"Handcrafted Airport Warning ({icao})")
-        dlg.configure(fg_color="#161920")
-        dlg.resizable(False, False)
-        dlg.transient(self)
-        dlg.grab_set()
-
-        w, h = 460, 240
-        try:
-            self.update_idletasks()
-            px = self.winfo_rootx() + (self.winfo_width() - w) // 2
-            py = self.winfo_rooty() + (self.winfo_height() - h) // 2
-            dlg.geometry(f"{w}x{h}+{max(40, px)}+{max(40, py)}")
-        except Exception:
-            dlg.geometry(f"{w}x{h}")
-
-        card = ctk.CTkFrame(dlg, fg_color="#1B1E24", corner_radius=10, border_width=0)
-        card.pack(fill="both", expand=True, padx=16, pady=16)
-
-        ctk.CTkLabel(
-            card,
-            text=f"ASOBO / MICROSOFT HANDCRAFTED AIRPORT ({icao})",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color="#38BDF8",
-            anchor="w"
-        ).pack(fill="x", padx=16, pady=(14, 8))
-
-        body_txt = (
-            f"{icao} is detected as a handcrafted Asobo / Microsoft airport.\n\n"
-            f"Generating a GateFinder GSX profile on handcrafted airports can conflict with "
-            f"GSX Pro native jetway replacements and hide terminal jetways.\n\n"
-            f"Are you sure you want to force-generate gatefinder_{icao}.ini + .py?"
-        )
-        ctk.CTkLabel(
-            card,
-            text=body_txt,
-            font=ctk.CTkFont(size=12),
-            text_color="#E2E8F0",
-            justify="left",
-            anchor="w",
-            wraplength=395
-        ).pack(fill="x", padx=16, pady=(0, 14))
-
-        btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.pack(fill="x", padx=16, pady=(0, 14))
-
-        def _do_cancel():
-            try:
-                dlg.destroy()
-            except Exception:
-                pass
-
-        def _do_confirm():
-            try:
-                dlg.destroy()
-            except Exception:
-                pass
-            if on_confirm:
-                on_confirm()
-
-        ctk.CTkButton(
-            btn_row,
-            text="Cancel",
-            height=30,
-            corner_radius=6,
-            fg_color="#2B303B",
-            hover_color="#383E4C",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=_do_cancel
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-        ctk.CTkButton(
-            btn_row,
-            text="Force Generate",
-            height=30,
-            corner_radius=6,
-            fg_color="#0A86C2",
-            hover_color="#086B9C",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=_do_confirm
-        ).pack(side="left", fill="x", expand=True, padx=(6, 0))
-
-    def _on_click_generate_gsx_profile(self):
-        icao = self._get_active_airport_icao()
-        if not icao or not self.backend:
+    def _on_click_create_gsx_profiles(self):
+        if not self.backend or not hasattr(self.backend, "create_gsx_profiles"):
             return
-        if getattr(self, "_gsx_gen_busy_icao", ""):
-            return
-        st = self.backend.get_gsx_profile_status(icao, force_refresh=True)
+        self._gsx_create_error = ""
+        self._btn_sb_gen_gsx.configure(state="disabled", text="Creating...")
+        icao = getattr(self, "_gsx_next_icao", "")
 
-        def _proceed_after_hc(force_hc=False):
-            if st.get("has_custom_profile"):
-                self._show_gsx_backup_confirm_dialog(
-                    icao,
-                    st.get("custom_files") or [],
-                    on_confirm=lambda: self._run_gsx_generate_async(icao, backup_existing=True, force_handcrafted=force_hc),
-                )
-            else:
-                self._run_gsx_generate_async(icao, backup_existing=False, force_handcrafted=force_hc)
-
-        if st.get("is_handcrafted"):
-            self._show_gsx_handcrafted_confirm_dialog(icao, on_confirm=lambda: _proceed_after_hc(force_hc=True))
-        else:
-            _proceed_after_hc(force_hc=False)
-
-    def _run_gsx_generate_async(self, icao, backup_existing=False, force_handcrafted=False):
-        self._gsx_gen_busy_icao = icao
-        self._last_sb_gsx_prof_sig = None
-        self._update_sidebar_gsx_profile_strip()
-
-        def _worker():
+        def _job():
             try:
-                res = self.backend.generate_gsx_profile(
-                    icao,
-                    backup_existing=backup_existing,
-                    allow_osm_fetch=True,
-                    force_handcrafted=force_handcrafted,
-                )
+                res = self.backend.create_gsx_profiles(icao)
+                self._gsx_create_error = "; ".join(res.get("errors") or [])[:120]
             except Exception as e:
-                res = {"ok": False, "icao": icao, "error": str(e)}
+                self._gsx_create_error = f"Error: {e}"[:120]
+            self._last_sb_gsx_prof_sig = None
+            self.backend._gui_sync_needed = True  # the main loop redraws the line
 
-            def _on_done():
-                self._gsx_gen_busy_icao = ""
-                if res.get("ok"):
-                    cnt = int(res.get("stands_count") or 0)
-                    self._gsx_prof_feedback_msg = (
-                        icao,
-                        f"Active: gatefinder_{icao}.ini + .py ({cnt} stands)",
-                        "#4ADE80",
-                        time.time() + 6.0,
-                    )
-                    self._last_rendered_signature = None
-                    try:
-                        fd = self.backend.get_dynamic_flight_data()
-                        if fd:
-                            self.last_flight_data = fd
-                            self.render_results(fd, preserve_camera=True)
-                    except Exception:
-                        pass
-                else:
-                    err_s = str(res.get("error") or "Generation failed.")
-                    self._gsx_prof_feedback_msg = (icao, f"Error: {err_s[:52]}", "#F87171", time.time() + 6.0)
-                self._last_sb_gsx_prof_sig = None
-                self._update_sidebar_gsx_profile_strip()
+        self._run_recurring("gsx", _job)
 
-            self.after(0, _on_done)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_click_restore_gsx_profile(self):
-        icao = self._get_active_airport_icao()
-        if not icao or not self.backend:
+    def _on_click_later_gsx_profile(self):
+        if not self.backend or not hasattr(self.backend, "put_off_gsx_profile"):
             return
-        if getattr(self, "_gsx_gen_busy_icao", ""):
-            return
-        self._gsx_gen_busy_icao = icao
+        self._gsx_create_error = ""
+        self.backend.put_off_gsx_profile(getattr(self, "_gsx_next_icao", ""))
         self._last_sb_gsx_prof_sig = None
-        self._update_sidebar_gsx_profile_strip()
-
-        def _worker():
-            try:
-                res = self.backend.restore_gsx_profile(icao)
-            except Exception as e:
-                res = {"ok": False, "icao": icao, "error": str(e)}
-
-            def _on_done():
-                self._gsx_gen_busy_icao = ""
-                if res.get("ok"):
-                    self._gsx_prof_feedback_msg = (
-                        icao,
-                        f"Restored original GSX profile for {icao}",
-                        "#38BDF8",
-                        time.time() + 5.0,
-                    )
-                    self._last_rendered_signature = None
-                    try:
-                        fd = self.backend.get_dynamic_flight_data()
-                        if fd:
-                            self.last_flight_data = fd
-                            self.render_results(fd, preserve_camera=True)
-                    except Exception:
-                        pass
-                else:
-                    err_s = str(res.get("error") or "Restore failed.")
-                    self._gsx_prof_feedback_msg = (icao, f"Error: {err_s[:52]}", "#F87171", time.time() + 5.0)
-                self._last_sb_gsx_prof_sig = None
-                self._update_sidebar_gsx_profile_strip()
-
-            self.after(0, _on_done)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self.backend._gui_sync_needed = True
 
     def _set_sidebar_collapsed(self, collapsed: bool, save_cfg: bool = True):
         self._sidebar_collapsed = bool(collapsed)
@@ -10944,7 +10553,7 @@ class GUIApp(ctk.CTk):
         else:
             self._sb_gsx_pill.grid_remove()
 
-        self._update_sidebar_gsx_profile_strip(airport_data)
+        self._update_sidebar_gsx_profile_strip()
 
         sel_rwy = airport_data.get("selected_runway") or "RWY"
         tr = airport_data.get("taxi_route") or {}
@@ -10982,7 +10591,8 @@ class GUIApp(ctk.CTk):
                 text_color="#FFFFFF" if is_cust_twy else "#CBD5E1"
             )
 
-        clearance_str = (tr.get("clearance_text") or f"Stand {gate_val} -> RWY {sel_rwy}").replace("➔", "->")
+        stand_lbl = raw_gate_fb if raw_gate_fb.upper().startswith("STAND ") else f"Stand {raw_gate_fb}"
+        clearance_str = (tr.get("clearance_text") or f"{stand_lbl} -> RWY {sel_rwy}").replace("➔", "->")
         self._render_clearance_pills(clearance_str, cam=cam, sel_rwy=sel_rwy, det_exit=det_exit)
 
         if self.config.settings.get("check_online_traffic", True) and airport_data.get("bypassed_summary"):
@@ -11081,20 +10691,20 @@ class GUIApp(ctk.CTk):
             self._last_strip_vals = strip_sig
             if hasattr(self, "_lbl_strip_logo") and self._lbl_strip_logo and self._lbl_strip_logo.winfo_exists():
                 self._lbl_strip_logo.configure(image=ctk_al_logo)
-                if ctk_al_logo is not None and self._lbl_strip_al.winfo_ismapped():
+                if ctk_al_logo is not None and self._lbl_strip_al.winfo_manager():
                     self._lbl_strip_logo.pack(side="left", padx=(0, 8), before=self._lbl_strip_al)
                 else:
                     self._lbl_strip_logo.pack_forget()
             self._lbl_strip_al.configure(text=al_str, fg_color=cam["s1"], text_color="#FFFFFF")
             self._lbl_strip_reg.configure(text=reg_str, fg_color=cam["s3"], text_color="#FFFFFF")
-            if reg_str and self._lbl_strip_ac.winfo_ismapped():
+            if reg_str and self._lbl_strip_ac.winfo_manager():
                 self._lbl_strip_reg.pack(side="left", padx=(0, 8), before=self._lbl_strip_ac)
             else:
                 self._lbl_strip_reg.pack_forget()
             self._lbl_strip_cs.configure(text=cs_str, fg_color=cam["s2"], text_color="#FFFFFF")
             if cs_str:
-                before_cs = self._lbl_strip_reg if (reg_str and self._lbl_strip_reg.winfo_ismapped()) else self._lbl_strip_ac
-                if before_cs.winfo_ismapped():
+                before_cs = self._lbl_strip_reg if (reg_str and self._lbl_strip_reg.winfo_manager()) else self._lbl_strip_ac
+                if before_cs.winfo_manager():
                     self._lbl_strip_cs.pack(side="left", padx=(0, 8), before=before_cs)
                 else:
                     self._lbl_strip_cs.pack(side="left", padx=(0, 8))

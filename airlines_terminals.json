@@ -885,6 +885,80 @@
             ]
         }
     },
+    "EGSS": {
+        "mapping": {
+            "Satellite 1": [
+                "1-19"
+            ],
+            "Satellite 2": [
+                "20-39",
+                "81-88"
+            ],
+            "Satellite 3": [
+                "40-59"
+            ]
+        },
+        "rules": {
+            "EXS": [
+                "Satellite 1"
+            ],
+            "TOM": [
+                "Satellite 1"
+            ],
+            "UAE": [
+                "Satellite 1"
+            ],
+            "THY": [
+                "Satellite 1"
+            ],
+            "PGT": [
+                "Satellite 1"
+            ],
+            "SXS": [
+                "Satellite 1"
+            ],
+            "RAM": [
+                "Satellite 1"
+            ],
+            "RJA": [
+                "Satellite 1"
+            ],
+            "DAH": [
+                "Satellite 1"
+            ],
+            "CAI": [
+                "Satellite 1"
+            ],
+            "CFE": [
+                "Satellite 1"
+            ],
+            "DLH": [
+                "Satellite 1"
+            ],
+            "AIZ": [
+                "Satellite 1"
+            ],
+            "HYS": [
+                "Satellite 1"
+            ],
+            "HYM": [
+                "Satellite 1"
+            ],
+            "FIA": [
+                "Satellite 1"
+            ],
+            "RYR": [
+                "Satellite 2",
+                "Satellite 3"
+            ],
+            "EZY": [
+                "Satellite 2"
+            ],
+            "TRA": [
+                "Satellite 2"
+            ]
+        }
+    },
     "LTFM": {
         "mapping": {
             "International": [

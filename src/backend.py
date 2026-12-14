@@ -22,6 +22,7 @@ from interoperability_hub import (
     gate_tokens_match,
 )
 from gsx_profile_generator import GSXProfileGenerator, is_gatefinder_profile_filename
+from web_security import is_known_host, is_foreign_web_request
 from SimConnect import SimConnect as SC, RECV_SIMOBJECT_DATA_BYTYPE, OBJECT_ID_USER
 from SimConnect.datadef import DataDefinition
 from SimConnect.scdefs import (
@@ -3761,9 +3762,7 @@ class GateFinderBackend:
         self.simconnect_manager = SimConnectManager(self)
         self.interop_hub = InteroperabilityHub(self, self.config)
         self.gsx_generator = GSXProfileGenerator(self)
-        self._gsx_status_cache = {}
         self._bgl_parking_index_cache = {}
-        self._upgrading_gf_icaos = set()
         self._msfs_live_bgl_data = {}
         self._msfs_live_bgl_raw_records = {}
         self._msfs_live_bgl_queried_session = set()
@@ -5769,18 +5768,6 @@ class GateFinderBackend:
             updated = self._ensure_msfs_live_bgl_stands(icao_u)
             if not updated:
                 return
-            # Upgrade any GateFinder-generated INI built from older default_db stands,
-            # or auto-generate for standard default airports now hydrated with live MSFS 2024 stands
-            try:
-                gf_ini = os.path.join(self.gsx_generator.get_gsx_dir(), f"gatefinder_{icao_u}.ini")
-                if os.path.isfile(gf_ini) and self.gsx_generator.is_legacy_gatefinder_ini(gf_ini):
-                    self.gsx_generator.upgrade_legacy_gatefinder_profile_if_needed(icao_u, gf_ini)
-                    self.reload_gsx_profiles(icao_u)
-                elif hasattr(self.gsx_generator, "maybe_auto_generate_for_airport"):
-                    self.gsx_generator.maybe_auto_generate_for_airport(icao_u, allow_osm_fetch=False, force_check=True)
-            except Exception:
-                pass
-
             # Rebuild coherent airport data so 100% of live MSFS stands + OSM/GSX aliases are fused
             try:
                 self.coherent_airports.pop(icao_u, None)
@@ -6116,7 +6103,6 @@ class GateFinderBackend:
         """
         installed_bgls = set()
         installed_packages = set()
-        handcrafted_asobo_icaos = set()
         comm_2020_set = self.config.settings.get("msfs_community_path", "")
         comm_2024_set = self.config.settings.get("msfs_community2024_path", "")
 
@@ -6168,9 +6154,6 @@ class GateFinderBackend:
             if nl.endswith(".disabled") or nl in ("gatefinder-ingame-panel", "wildbill75-gatefinder"):
                 return
             if is_official_dir and nl.startswith(asobo_prefixes):
-                m_hc = re.match(r"^(?:fs20-|fs24-)?(?:asobo|microsoft|fs-base)-airport-([a-z0-9]{3,4})(?:-|$)", nl)
-                if m_hc:
-                    handcrafted_asobo_icaos.add(m_hc.group(1).upper())
                 return
             installed_packages.add(nl)
             layout_path = os.path.join(pkg_path, "layout.json")
@@ -6205,7 +6188,6 @@ class GateFinderBackend:
 
         self.installed_packages = installed_packages
         self.installed_bgls = installed_bgls
-        self.handcrafted_asobo_icaos = handcrafted_asobo_icaos
         if hasattr(self, "taxi_router") and self.taxi_router is not None:
             new_roots = sorted(target_dirs)
             if new_roots and getattr(self.taxi_router, "msfs_package_roots", None) != new_roots:
@@ -6695,23 +6677,6 @@ class GateFinderBackend:
         and resolves every GSX entry back to its underlying MSFS BGL TAXI_PARKING identifier.
         """
         icao_u = str(icao or "").strip().upper()
-        is_gf_file = is_gatefinder_profile_filename(os.path.basename(filepath))
-        if (
-            is_gf_file
-            and icao_u
-            and icao_u not in getattr(self, "_upgrading_gf_icaos", set())
-            and hasattr(self, "gsx_generator")
-            and self.gsx_generator
-            and hasattr(self.gsx_generator, "upgrade_legacy_gatefinder_profile_if_needed")
-        ):
-            self._upgrading_gf_icaos.add(icao_u)
-            try:
-                self.gsx_generator.upgrade_legacy_gatefinder_profile_if_needed(icao_u, filepath)
-            except Exception:
-                pass
-            finally:
-                self._upgrading_gf_icaos.discard(icao_u)
-
         parser = configparser.ConfigParser(interpolation=None)
         try:
             try:
@@ -6952,7 +6917,7 @@ class GateFinderBackend:
                 lat=lat,
                 lon=lon,
                 max_dist_m=25.0,
-                is_third_party_gsx_ini=(not is_gf_file),
+                is_third_party_gsx_ini=True,
             )
             msfs_stand = (
                 bgl_rec["msfs_stand"]
@@ -7045,7 +7010,7 @@ class GateFinderBackend:
         if gsx_path and os.path.exists(gsx_path):
             try:
                 for filename in os.listdir(gsx_path):
-                    if filename.lower().endswith('.ini'):
+                    if filename.lower().endswith('.ini') and not is_gatefinder_profile_filename(filename):
                         icao = extract_icao_from_filename(filename)
                         if not icao:
                             continue
@@ -7058,129 +7023,36 @@ class GateFinderBackend:
                 pass
         self.data.reset_index(ini_index)
 
-    def reload_gsx_profiles(self, icao=None):
-        """
-        Immediately reloads GSX profile metadata (.ini + .py) after generating or restoring
-        a profile so GateFinder, stand headers, airlines, and GSX arrival automation reflect
-        the updated labels right away.
-        """
-        icao_u = str(icao or "").strip().upper()
-        self.load_data()
-        if icao_u:
-            self._gsx_status_cache.pop(icao_u, None)
-        else:
-            self._gsx_status_cache.clear()
-
-        # Clear GSXArrivalAutomator's cached .py/.ini stand lookup
+    def get_gsx_offer(self):
+        """GSX profiles GateFinder can create for the current flight (see GSXProfileGenerator.offer)."""
+        fd = self.current_flight_data or {}
         try:
-            gsx_auto = getattr(getattr(self, "interop_hub", None), "gsx_automator", None)
-            if gsx_auto is not None and isinstance(getattr(gsx_auto, "_custom_stand_cache", None), dict):
-                if icao_u:
-                    gsx_auto._custom_stand_cache.pop(icao_u, None)
-                else:
-                    gsx_auto._custom_stand_cache.clear()
-        except Exception:
-            pass
+            departure, arrival = [str((fd.get(p) or {}).get("icao") or "").strip().upper() for p in ("departure", "arrival")]
+            offer = self.gsx_generator.offer([departure, arrival])
+            nxt = offer.get("next")
+            offer["next_phase"] = ("departure" if nxt == departure else "arrival") if nxt else ""
+            return offer
+        except Exception as e:
+            print(f"[GSX] offer failed: {e}")
+            return {"creatable": [], "created": [], "next": "", "next_phase": ""}
 
-        # Eagerly load the target ICAO so its stands/aliases are hot in self.data
-        if icao_u:
-            try:
-                _ = self.data.get(icao_u)
-            except Exception:
-                pass
+    def create_gsx_profiles(self, icao=None):
+        """Creates one profile: the airport the user was asked about (`next` when not given)."""
+        offer = self.get_gsx_offer()
+        icao = str(icao or "").strip().upper() or offer.get("next")
+        if not icao or icao not in offer["creatable"]:
+            return {"ok": False, "created": [], "errors": []}
+        res = self.gsx_generator.create_profile(icao)
+        if not res.get("ok"):
+            return {"ok": False, "created": [], "errors": [str(res.get("error"))]}
+        return {"ok": True, "created": [icao], "errors": []}
 
-        # Refresh active flight_data departure/arrival stand metadata in place if matching ICAO
-        cfd = getattr(self, "current_flight_data", None)
-        if isinstance(cfd, dict):
-            updated_any = False
-            for phase_k in ("departure", "arrival"):
-                apt_d = cfd.get(phase_k)
-                if not isinstance(apt_d, dict):
-                    continue
-                apt_icao = str(apt_d.get("icao") or "").strip().upper()
-                if not apt_icao:
-                    continue
-                if icao_u and apt_icao != icao_u:
-                    continue
-                apt_d["gsx_profile_status"] = self.get_gsx_profile_status(apt_icao, force_refresh=True)
-                cur_gate = apt_d.get("gate")
-                if cur_gate:
-                    try:
-                        _, _, g_meta = self.resolve_stand_in_airport_db(
-                            apt_icao,
-                            cur_gate,
-                            fallback_lat=apt_d.get("lat"),
-                            fallback_lon=apt_d.get("lon"),
-                        )
-                        if isinstance(g_meta, dict):
-                            if g_meta.get("terminal"):
-                                apt_d["terminal"] = g_meta["terminal"]
-                            if g_meta.get("wingspan") and float(g_meta.get("wingspan", 0)) < 500.0:
-                                apt_d["wingspan"] = float(g_meta["wingspan"])
-                            if g_meta.get("has_jetway") is not None:
-                                apt_d["has_jetway"] = bool(g_meta["has_jetway"])
-                            self._apply_stand_display_fields(apt_d, g_meta=g_meta)
-                        else:
-                            self._apply_stand_display_fields(apt_d)
-                    except Exception:
-                        pass
-                updated_any = True
-            if updated_any:
-                self._gui_sync_needed = True
-
-    def get_gsx_profile_status(self, icao, force_refresh=False):
-        icao_u = str(icao or "").strip().upper()
-        if not icao_u:
-            return {
-                "icao": "",
-                "has_gatefinder_profile": False,
-                "gatefinder_files": [],
-                "has_custom_profile": False,
-                "custom_files": [],
-                "has_backup": False,
-                "backup_files": [],
-                "status_code": "none",
-                "status_label": "No GSX profile",
-            }
-        now_t = time.time()
-        cached = self._gsx_status_cache.get(icao_u)
-        if (not force_refresh) and cached and (now_t - cached[0]) < 2.0:
-            return dict(cached[1])
-        st = self.gsx_generator.get_status(icao_u)
-        self._gsx_status_cache[icao_u] = (now_t, dict(st))
-        return st
-
-    def generate_gsx_profile(self, icao, backup_existing=False, allow_osm_fetch=True, force_handcrafted=False):
-        icao_u = str(icao or "").strip().upper()
-        res = self.gsx_generator.generate_airport_profile(
-            icao_u,
-            backup_existing=bool(backup_existing),
-            allow_osm_fetch=bool(allow_osm_fetch),
-            reload_backend=True,
-            force_handcrafted=bool(force_handcrafted),
-        )
-        if icao_u:
-            self._gsx_status_cache.pop(icao_u, None)
-        return res
-
-    def restore_gsx_profile(self, icao):
-        icao_u = str(icao or "").strip().upper()
-        res = self.gsx_generator.restore_airport_profile(icao_u, reload_backend=True)
-        if icao_u:
-            self._gsx_status_cache.pop(icao_u, None)
-        return res
+    def put_off_gsx_profile(self, icao):
+        self.gsx_generator.put_off(icao)
+        return {"ok": True}
 
     def clear_all_gatefinder_gsx_profiles(self):
-        return self.gsx_generator.clear_all_gatefinder_profiles(reload_backend=True)
-
-    def start_batch_generate_gsx_profiles(self, icaos=None):
-        return self.gsx_generator.start_batch_generation_async(icaos=icaos, reload_backend=True)
-
-    def get_batch_gsx_status(self):
-        return self.gsx_generator.get_batch_status()
-
-    def cancel_batch_gsx_generation(self):
-        return self.gsx_generator.cancel_batch_generation()
+        return self.gsx_generator.clear_all_gatefinder_profiles()
 
     def _load_airlines(self):
         return {
@@ -7619,7 +7491,7 @@ class GateFinderBackend:
         if icao_u not in self.data and gsx_path and os.path.exists(gsx_path):
             try:
                 for filename in os.listdir(gsx_path):
-                    if filename.lower().endswith(".ini") and extract_icao_from_filename(filename) == icao_u:
+                    if filename.lower().endswith(".ini") and not is_gatefinder_profile_filename(filename) and extract_icao_from_filename(filename) == icao_u:
                         filepath = os.path.join(gsx_path, filename)
                         parsed_gates = self._parse_gsx_ini_file(icao_u, filepath)
                         if parsed_gates:
@@ -10257,16 +10129,6 @@ class GateFinderBackend:
                 self.current_flight_data["arrival"]["gsx_status"] = self.interop_hub.get_arrival_gsx_status()
         self._save_session_state()
 
-        # Auto-generate gatefinder_<ICAO>.ini + .py in background for standard default airports
-        # (strictly skips Asobo/Microsoft handcrafted airports, payware sceneries, and existing custom GSX profiles)
-        if hasattr(self, "gsx_generator") and self.gsx_generator is not None:
-            for _ag_ph in ("departure", "arrival"):
-                _ag_apt = self.current_flight_data.get(_ag_ph)
-                if isinstance(_ag_apt, dict) and _ag_apt.get("icao"):
-                    try:
-                        self.gsx_generator.auto_generate_if_eligible_async(_ag_apt["icao"], allow_osm_fetch=False)
-                    except Exception:
-                        pass
 
         return self.current_flight_data
 
@@ -10906,11 +10768,6 @@ class GateFinderBackend:
                 "dist_m": round(best_dist, 1),
             }
             gps_cache[grid_key] = res
-            if hasattr(self, "gsx_generator") and self.gsx_generator is not None:
-                try:
-                    self.gsx_generator.auto_generate_if_eligible_async(best_icao, allow_osm_fetch=False)
-                except Exception:
-                    pass
             return res
 
         # 2. Fallback: query OpenStreetMap bounding box for VFR/GA airfields not in builtin_data (e.g. LFPN, LFPZ)
@@ -13017,6 +12874,10 @@ class GateFinderBackend:
         if route_lock is None:
             self._route_calc_lock = threading.RLock()
             route_lock = self._route_calc_lock
+        # Takes the hub lock, so it must come before the route lock: the AI ATC watcher holds them in the
+        # order hub -> route, and taking them the other way round here froze both threads
+        if manual and hasattr(self, "interop_hub") and self.interop_hub:
+            self.interop_hub.on_user_runway_selected(phase, rwy_id)
         with route_lock:
             if manual:
                 if apt.get("custom_taxi_mode"):
@@ -13031,8 +12892,6 @@ class GateFinderBackend:
                     self._last_dep_route_key = None
                 else:
                     self._last_arr_route_key = None
-            if manual and hasattr(self, "interop_hub") and self.interop_hub:
-                self.interop_hub.on_user_runway_selected(phase, rwy_id)
             apt["selected_runway"] = rwy_id
             if apt.get("chart_data") and apt.get("gate") and apt.get("lat") is not None:
                 u_lat = self.simconnect_manager.user_lat if hasattr(self, "simconnect_manager") else None
@@ -13061,7 +12920,7 @@ class GateFinderBackend:
           - action='clear': clears the taxi route so the pilot can click taxiway badges from scratch (custom_taxi_mode=True, atc_taxi_via=[])
           - via_list=['A', 'B', 'A']: sets the exact user-ordered custom taxiway list (no pruning, no re-sorting, repeats allowed)
           - remove_idx=1: removes the pick at 0-based index 1 from the custom route
-          - toggle_twy='W2': appends to the pick list (allowing repeated taxiways like A, B, A); if it matches the most recently added pick, pops only that last entry
+          - toggle_twy='W2': switches 'W2' on (appended to the pick list) or off (removed from it) like the map badge it comes from
           - remove_twy='W2': legacy fallback removing the last occurrence of 'W2' from the route
         """
         if not self.current_flight_data or phase not in ("departure", "arrival"):
@@ -13119,10 +12978,8 @@ class GateFinderBackend:
                     apt["custom_taxi_mode"] = True
                     apt["atc_taxi_via"] = [twy_u]
                 else:
-                    cur_list = list(apt["atc_taxi_via"])
-                    if cur_list and re.sub(r'[\s_\-]+', '', str(cur_list[-1]).upper()) == twy_norm:
-                        cur_list.pop()
-                    else:
+                    cur_list = [x for x in apt["atc_taxi_via"] if re.sub(r'[\s_\-]+', '', str(x).upper()) != twy_norm]
+                    if len(cur_list) == len(apt["atc_taxi_via"]):
                         cur_list.append(twy_u)
                     apt["atc_taxi_via"] = cur_list
 
@@ -13617,8 +13474,7 @@ class GateFinderBackend:
                     _apt_d["city"] = self.get_airport_city(_apt_d["icao"], lat=_apt_d.get("lat"), lon=_apt_d.get("lon"))
                 if _apt_d.get("icao") and _apt_d.get("gate"):
                     self._apply_stand_display_fields(_apt_d)
-                if _apt_d.get("icao"):
-                    _apt_d["gsx_profile_status"] = self.get_gsx_profile_status(_apt_d["icao"])
+        fd["gsx_offer"] = self.get_gsx_offer()
         fd["pending_live_stand_prompt"] = getattr(self, "pending_live_stand_prompt", None)
         fd["pending_simbrief_mismatch"] = getattr(self, "pending_simbrief_mismatch", None)
         fd["suppress_popups_in_cockpit"] = bool(self.config.settings.get("suppress_popups_in_cockpit", False))
@@ -13859,14 +13715,31 @@ class GateFinderBackend:
         return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", rel_p))
 
     def start_server(self):
-        class APIHandler(http.server.SimpleHTTPRequestHandler):
+        # BaseHTTPRequestHandler, not SimpleHTTPRequestHandler: the latter answers HEAD with local files
+        class APIHandler(http.server.BaseHTTPRequestHandler):
             backend_instance = self
-            
+
             def log_message(self, format, *args):
                 pass
-                
+
+            def _refusal_reason(self):
+                if not is_known_host(self.headers.get("Host")):
+                    return "Unknown host name. Open GateFinder with the IP address shown in the application."
+                path = urlparse(self.path).path
+                if path.startswith("/api/") and is_foreign_web_request(self.headers):
+                    return "Request from another website refused."
+                return None
+
+            def _refuse(self, reason):
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": reason}).encode('utf-8'))
+
             def end_headers(self):
-                self.send_header('Access-Control-Allow-Origin', '*')
+                headers = getattr(self, "headers", None)
+                if headers is not None and is_known_host(headers.get("Host")) and not is_foreign_web_request(headers):
+                    self.send_header('Access-Control-Allow-Origin', headers.get("Origin") or '*')
+                    self.send_header('Vary', 'Origin')
                 self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
                 self.send_header('Access-Control-Allow-Headers', '*')
                 if not getattr(self, '_custom_cache_control', False):
@@ -13878,10 +13751,18 @@ class GateFinderBackend:
                 super().end_headers()
 
             def do_OPTIONS(self):
+                reason = self._refusal_reason()
+                if reason:
+                    self._refuse(reason)
+                    return
                 self.send_response(200)
                 self.end_headers()
 
             def do_GET(self):
+                reason = self._refusal_reason()
+                if reason:
+                    self._refuse(reason)
+                    return
                 parsed = urlparse(self.path)
                 if parsed.path in ('/', '/index.html', '/efb', '/phone', '/tablet'):
                     web_html = """<!DOCTYPE html>
@@ -13892,7 +13773,7 @@ class GateFinderBackend:
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <title>GateFinder V2.1.5 - Live Web EFB</title>
-    <link rel="stylesheet" href="/GateFinderPanel.css?v=223" />
+    <link rel="stylesheet" href="/GateFinderPanel.css?v=224" />
     <style>
         html, body {
             margin: 0;
@@ -14107,11 +13988,13 @@ class GateFinderBackend:
         }
         body.env-phone .phase-tabs-row {
             gap: 4px !important;
+            flex-wrap: wrap !important;
         }
         body.env-phone #TabDep {
             margin-right: 0 !important;
         }
         body.env-phone .phase-card {
+            flex: 1 1 auto !important;
             min-height: 32px !important;
             padding: 4px 6px !important;
             border-radius: 8px !important;
@@ -14237,7 +14120,7 @@ class GateFinderBackend:
             display: none !important;
         }
     </style>
-    <script type="text/javascript" src="/GateFinderPanel.js?v=223"></script>
+    <script type="text/javascript" src="/GateFinderPanel.js?v=224"></script>
 </head>
 <body class="border-box color-white">
     <gsx-gatefinder-panel>
@@ -14398,15 +14281,15 @@ class GateFinderBackend:
                 let standDisp = apt.gate_display || apt.gate;
                 let standTxt = standDisp ? ("STAND " + standDisp) : "NO STAND";
                 let rwyTxt = apt.selected_runway ? ("RWY " + apt.selected_runway) : "RWY --";
-                let html = '<span class="mob-hud-pill" style="background:' + cam.s1 + ';">' + standTxt + '</span>';
-                html += '<span class="mob-hud-pill" style="background:' + cam.s2 + ';">' + rwyTxt + '</span>';
+                let html = '<span class="mob-hud-pill" style="background:' + cam.s1 + ';">' + panel.escapeHtml(standTxt) + '</span>';
+                html += '<span class="mob-hud-pill" style="background:' + cam.s2 + ';">' + panel.escapeHtml(rwyTxt) + '</span>';
                 let twys = tr.taxiways || [];
                 if (twys.length > 0) {
                     for (let i = 0; i < twys.length; i++) {
-                        html += '<span class="mob-hud-pill" style="background:#2B303B;">' + twys[i] + '</span>';
+                        html += '<span class="mob-hud-pill" style="background:#2B303B;">' + panel.escapeHtml(twys[i]) + '</span>';
                     }
                 } else if (apt.gate_source) {
-                    html += '<span class="mob-hud-pill" style="background:#2B303B;">' + apt.gate_source + '</span>';
+                    html += '<span class="mob-hud-pill" style="background:#2B303B;">' + panel.escapeHtml(apt.gate_source) + '</span>';
                 }
                 if (hudRoute.getAttribute("data-last") !== html) {
                     hudRoute.setAttribute("data-last", html);
@@ -14505,13 +14388,14 @@ class GateFinderBackend:
                             raw_bytes = f.read()
                         if fname.endswith('.html'):
                             ts_b = str(int(time.time())).encode('ascii')
-                            raw_bytes = raw_bytes.replace(b'?v=223', b'?v=' + ts_b).replace(b'?v=222', b'?v=' + ts_b).replace(b'?v=219', b'?v=' + ts_b).replace(b'?v=218', b'?v=' + ts_b).replace(b'?v=217', b'?v=' + ts_b).replace(b'?v=216', b'?v=' + ts_b).replace(b'?v=215', b'?v=' + ts_b).replace(b'?v=214', b'?v=' + ts_b).replace(b'?v=213', b'?v=' + ts_b).replace(b'?v=212', b'?v=' + ts_b).replace(b'?v=211', b'?v=' + ts_b).replace(b'?v=210', b'?v=' + ts_b).replace(b'?v=209', b'?v=' + ts_b).replace(b'?v=208', b'?v=' + ts_b).replace(b'?v=207', b'?v=' + ts_b).replace(b'?v=206', b'?v=' + ts_b).replace(b'?v=205', b'?v=' + ts_b).replace(b'?v=204', b'?v=' + ts_b).replace(b'?v=203', b'?v=' + ts_b)
+                            raw_bytes = raw_bytes.replace(b'?v=224', b'?v=' + ts_b).replace(b'?v=223', b'?v=' + ts_b).replace(b'?v=222', b'?v=' + ts_b).replace(b'?v=219', b'?v=' + ts_b).replace(b'?v=218', b'?v=' + ts_b).replace(b'?v=217', b'?v=' + ts_b).replace(b'?v=216', b'?v=' + ts_b).replace(b'?v=215', b'?v=' + ts_b).replace(b'?v=214', b'?v=' + ts_b).replace(b'?v=213', b'?v=' + ts_b).replace(b'?v=212', b'?v=' + ts_b).replace(b'?v=211', b'?v=' + ts_b).replace(b'?v=210', b'?v=' + ts_b).replace(b'?v=209', b'?v=' + ts_b).replace(b'?v=208', b'?v=' + ts_b).replace(b'?v=207', b'?v=' + ts_b).replace(b'?v=206', b'?v=' + ts_b).replace(b'?v=205', b'?v=' + ts_b).replace(b'?v=204', b'?v=' + ts_b).replace(b'?v=203', b'?v=' + ts_b)
                         self.wfile.write(raw_bytes)
                         return
 
                 if parsed.path == '/api/airline_logo':
                     query = parse_qs(parsed.query)
-                    code = query.get('code', [''])[0].strip().upper()
+                    # `code` ends up in a cache file name and the sizes allocate an image: bound both
+                    code = re.sub(r'[^A-Z0-9]', '', query.get('code', [''])[0].strip().upper())[:8]
                     try:
                         sz = int(query.get('size', ['24'])[0])
                     except Exception:
@@ -14524,6 +14408,8 @@ class GateFinderBackend:
                         rad_arg = int(query.get('radius', ['0'])[0])
                     except Exception:
                         rad_arg = 0
+                    w_arg = min(w_arg, 256) if w_arg else None
+                    rad_arg = max(0, min(rad_arg, 64))
                     png_bytes = APIHandler.backend_instance.get_airline_pill_png_bytes(
                         code, size=sz, allow_network=True, width=w_arg, corner_radius=rad_arg
                     )
@@ -14711,39 +14597,34 @@ class GateFinderBackend:
                     self.wfile.write(json.dumps(fd).encode())
                     return
 
-                if parsed.path == '/api/gsx_profile_status':
-                    query = parse_qs(parsed.query)
-                    icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
-                    refresh_q = query.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
-                    st = APIHandler.backend_instance.get_gsx_profile_status(icao_q, force_refresh=refresh_q)
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(json.dumps(st).encode('utf-8'))
-                    return
-
-                if parsed.path == '/api/generate_gsx_profile':
-                    query = parse_qs(parsed.query)
-                    icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
-                    bak_q = query.get('backup_existing', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
-                    force_hc_q = query.get('force_handcrafted', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+                if parsed.path == '/api/create_gsx_profiles':
                     bi = APIHandler.backend_instance
                     try:
-                        res = bi.generate_gsx_profile(
-                            icao_q,
-                            backup_existing=bak_q,
-                            allow_osm_fetch=True,
-                            force_handcrafted=force_hc_q,
-                        )
-                        if res.get("ok"):
-                            bi._gui_sync_needed = True
-                            res["flight_data"] = bi.get_dynamic_flight_data()
+                        res = bi.create_gsx_profiles(parse_qs(parsed.query).get('icao', [''])[0])
+                        bi._gui_sync_needed = True
+                        res["flight_data"] = bi.get_dynamic_flight_data()
                         self.send_response(200)
                         self.end_headers()
                         self.wfile.write(json.dumps(res).encode('utf-8'))
                     except Exception as ex_gen:
                         self.send_response(500)
                         self.end_headers()
-                        self.wfile.write(json.dumps({"ok": False, "icao": icao_q, "error": str(ex_gen)}).encode('utf-8'))
+                        self.wfile.write(json.dumps({"ok": False, "errors": [str(ex_gen)]}).encode('utf-8'))
+                    return
+
+                if parsed.path == '/api/later_gsx_profile':
+                    bi = APIHandler.backend_instance
+                    try:
+                        res = bi.put_off_gsx_profile(parse_qs(parsed.query).get('icao', [''])[0])
+                        bi._gui_sync_needed = True
+                        res["flight_data"] = bi.get_dynamic_flight_data()
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(json.dumps(res).encode('utf-8'))
+                    except Exception as ex_later:
+                        self.send_response(500)
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"ok": False, "errors": [str(ex_later)]}).encode('utf-8'))
                     return
 
                 if parsed.path == '/api/clear_all_gsx_profiles':
@@ -14759,39 +14640,6 @@ class GateFinderBackend:
                         self.send_response(500)
                         self.end_headers()
                         self.wfile.write(json.dumps({"ok": False, "error": str(ex_clr)}).encode('utf-8'))
-                    return
-
-                if parsed.path == '/api/restore_gsx_profile':
-                    query = parse_qs(parsed.query)
-                    icao_q = re.sub(r'[^A-Z0-9]', '', query.get('icao', [''])[0].strip().upper())[:4]
-                    bi = APIHandler.backend_instance
-                    try:
-                        res = bi.restore_gsx_profile(icao_q)
-                        if res.get("ok"):
-                            bi._gui_sync_needed = True
-                            res["flight_data"] = bi.get_dynamic_flight_data()
-                        self.send_response(200)
-                        self.end_headers()
-                        self.wfile.write(json.dumps(res).encode('utf-8'))
-                    except Exception as ex_rst:
-                        self.send_response(500)
-                        self.end_headers()
-                        self.wfile.write(json.dumps({"ok": False, "icao": icao_q, "error": str(ex_rst)}).encode('utf-8'))
-                    return
-
-                if parsed.path == '/api/batch_generate_gsx_profiles':
-                    query = parse_qs(parsed.query)
-                    action = query.get('action', ['status'])[0].strip().lower()
-                    bi = APIHandler.backend_instance
-                    if action == 'start':
-                        res = bi.start_batch_generate_gsx_profiles()
-                    elif action == 'cancel':
-                        res = bi.cancel_batch_gsx_generation()
-                    else:
-                        res = bi.get_batch_gsx_status()
-                    self.send_response(200)
-                    self.end_headers()
-                    self.wfile.write(json.dumps(res).encode('utf-8'))
                     return
 
                 if parsed.path == '/api/resolve_live_stand':
@@ -14908,7 +14756,7 @@ class GateFinderBackend:
                         if username.isdigit():
                             url = f"https://www.simbrief.com/api/xml.fetcher.php?userid={username}&json=1"
                         else:
-                            url = f"https://www.simbrief.com/api/xml.fetcher.php?username={username}&json=1"
+                            url = f"https://www.simbrief.com/api/xml.fetcher.php?username={urllib.parse.quote(username)}&json=1"
                         
                         req = urllib.request.Request(url, headers={'User-Agent': 'GateFinder-Client'})
                         with urllib.request.urlopen(req, timeout=5) as response:

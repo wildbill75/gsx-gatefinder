@@ -7658,12 +7658,23 @@ class TaxiRouter:
                 elif atc_hold_matched and last_via_u:
                     hold_name = last_via_u
 
+            def _on_departure_runway(eref):
+                s = str(eref or "")
+                if not s.startswith("RWY"):
+                    return False
+                if s == f"RWY {(target_rwy_obj or {}).get('ref', '')}":
+                    return True
+                ends = {p.strip().upper().lstrip("0") for p in s[3:].split("/")}
+                return str(runway_id or "").strip().upper().lstrip("0") in ends
+
             def _clip_backtrack_runway(p_coords, e_refs):
+                # Stop where the route turns onto the departure runway instead of backtracking along it.
+                # A stretch along any other runway is part of the taxi and must not cut the route.
                 if not is_crossing_rwy and len(p_coords) > 2 and len(e_refs) == len(p_coords) - 1:
                     rwy_run_start = None
                     consec_rwy = 0
                     for idx_e, eref in enumerate(e_refs):
-                        if str(eref or "").startswith("RWY"):
+                        if _on_departure_runway(eref):
                             if consec_rwy == 0:
                                 rwy_run_start = idx_e
                             consec_rwy += 1

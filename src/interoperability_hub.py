@@ -787,6 +787,8 @@ class GSXArrivalAutomator:
             try:
                 for fn in os.listdir(d):
                     fn_l = fn.lower()
+                    if re.match(r"^(?:gatefinder_[a-z0-9]{3,4}\.(?:ini|py)|[a-z0-9]{3,4}-gatefinder\.ini)$", fn_l):
+                        continue  # GateFinder's own partial profiles hold no stand data
                     if not (fn_l.startswith(icao_l) and (len(fn_l) == 4 or not fn_l[4].isalpha())):
                         if not re.search(rf'(?:^|[_\-\s]){re.escape(icao_l)}(?:[_\-\.\s]|$)', fn_l):
                             continue
@@ -6597,7 +6599,7 @@ class InteroperabilityHub:
             can_phys_warp = True
             if sc and hasattr(sc, "can_warp_user_aircraft_to") and lat is not None and lon is not None:
                 can_phys_warp, _ = sc.can_warp_user_aircraft_to(lat, lon)
-            elif not sc or not sc.connected or self._is_airborne_now():
+            elif not sc or not sc.connected or getattr(sc, "user_on_ground", None) is False:
                 can_phys_warp = False
 
             use_gsx_warp = bool(gsx_installed and (couatl_proc or couatl_lvar_ok) and can_phys_warp)

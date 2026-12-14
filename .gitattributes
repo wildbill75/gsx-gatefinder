@@ -1,0 +1,2 @@
+# MSFS checks file sizes against layout.json: store and check out the panel byte for byte.
+MSFS_Package/** -text
