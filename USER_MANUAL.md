@@ -1,8 +1,8 @@
-# GateFinder V2.1.3 — User Manual (MSFS 2020 & MSFS 2024)
+# GateFinder V2.1.5 — User Manual (MSFS 2020 & MSFS 2024)
 
-**GateFinder V2.1.3** is an all-in-one airport surface navigation, intelligent stand assignment, GSX Pro integration, and AI ATC ground companion for **Microsoft Flight Simulator 2020 & 2024**. It operates as:
+**GateFinder V2.1.5** is an all-in-one airport surface navigation, intelligent stand assignment, GSX Pro integration, and AI ATC ground companion for **Microsoft Flight Simulator 2020 & 2024**. It operates as:
 - A standalone **Desktop Application** (with 4K / high-DPI support, scrollable Settings, and persistent window geometry),
-- A native **MSFS 2024 Tablet EFB App** & **MSFS 2020/2024 In-Game Toolbar Panel (`GATEFINDER V2.1.3`)** optimized for 2D monitors and **Virtual Reality (VR)**,
+- A native **MSFS 2024 Tablet EFB App** & **MSFS 2020/2024 In-Game Toolbar Panel (`GATEFINDER V2.1.5`)** optimized for 2D monitors and **Virtual Reality (VR)**,
 - A native **Fenix A319 / A320 / A321 Cockpit EFB App** (on both Captain and First Officer tablets),
 - A **Live Web EFB** accessible on any iPad, Android tablet, or smartphone via QR code.
 
@@ -19,7 +19,7 @@
 7. [ATC Taxi Clearance & Interactive Taxiway Route Editing (VATSIM / IVAO / VR)](#7-atc-taxi-clearance--interactive-taxiway-route-editing-vatsim--ivao--vr)
 8. [Interactive Lido Surface Chart & `Follow + Hdg Up` Smart Zoom](#8-interactive-lido-surface-chart--follow--hdg-up-smart-zoom)
 9. [Live Traffic, Multi-Column Stand Status & MARS Stand Protection](#9-live-traffic-multi-column-stand-status--mars-stand-protection)
-10. [MSFS 2024 EFB App, In-Game Toolbar Panel (`GATEFINDER V2.1.3`), VR & Fenix EFB](#10-msfs-2024-efb-app-in-game-toolbar-panel-gatefinder-v213-vr--fenix-efb)
+10. [MSFS 2024 EFB App, In-Game Toolbar Panel (`GATEFINDER V2.1.5`), VR & Fenix EFB](#10-msfs-2024-efb-app-in-game-toolbar-panel-gatefinder-v215-vr--fenix-efb)
 11. [External Tablet & Smartphone Web EFB (QR Code)](#11-external-tablet--smartphone-web-efb-qr-code)
 12. [Settings Reference](#12-settings-reference)
 13. [Troubleshooting & Uninstallation](#13-troubleshooting--uninstallation)
@@ -41,8 +41,10 @@
 
 ## 2. Installation & Initial Setup
 
-1. **Extract & Launch**:
-   - Place the `GateFinder` folder anywhere on your PC and launch `GateFinder.exe`.
+1. **Install or Extract**:
+   - **Installer (recommended):** run `GateFinder_Setup_V2.1.5.exe` (English or French, no administrator rights needed). Updating an installed version keeps your settings.
+   - **Portable:** place the `GateFinder` folder anywhere on your PC and launch `GateFinder.exe`.
+   - **Updates:** GateFinder does not update itself. New versions are published on [flightsim.to](https://flightsim.to). After updating, reinstall the in-sim panel (step 5).
    - A fast native startup splash screen appears immediately while GateFinder initializes and fetches your active SimBrief flight plan.
 2. **Open Settings**:
    - Click the **Settings** button in the top-right corner of the main window.
@@ -53,7 +55,7 @@
      - Click **Auto-Detect** next to **GSX Profile Path** (default: `%APPDATA%\Virtuali\GSX\MSFS`).
      - Verify your **Primary Community Folder** and/or **Secondary / MSFS 2024 Folder** (automatically detected from your MSFS `UserCfg.opt`).
 5. **Install the MSFS In-Game Panel / MSFS 2024 EFB / Fenix EFB**:
-   - Click **Install Panel**. GateFinder deploys the `gatefinder-ingame-panel` package (`GATEFINDER V2.1.3`) into your Community folder(s), enabling both the **MSFS Toolbar Panel**, the **native MSFS 2024 EFB App**, and (when enabled) the **Fenix A320 EFB App**.
+   - Click **Install MSFS EFB** (and **Install Fenix EFB** if you fly the Fenix). GateFinder deploys the `gatefinder-ingame-panel` package (`GATEFINDER V2.1.5`) into your Community folder(s), enabling both the **MSFS Toolbar Panel**, the **native MSFS 2024 EFB App**, and (when enabled) the **Fenix A320 EFB App**.
 6. **Return to Main View**:
    - Click **Back** in the top-right corner—all settings are saved automatically.
 
@@ -111,7 +113,7 @@ When you click **Import SimBrief** (or on startup), GateFinder cross-checks your
 
 ## 5. Airline, Cargo, Military (`Mil`), Business Jet & GA Operations
 
-GateFinder V2.0.7 automatically adapts its stand selection engine to five distinct aviation categories without requiring manual mode switching:
+GateFinder automatically adapts its stand selection engine to five distinct aviation categories without requiring manual mode switching:
 
 1. **Commercial Passenger Airlines**:
    - Matches your airline ICAO code to real-world terminal rules (`airlines_terminals.json`), GSX `.ini` gate assignments, and MSFS scenery airline codes, prioritizing jetway-equipped gates with realistic wingspan margins (including automatic **MARS multi-stand bay resolution** for narrowbody vs. widebody variants).
@@ -130,7 +132,7 @@ GateFinder V2.0.7 automatically adapts its stand selection engine to five distin
 ## 6. Position Selector Modal, Map Stand Selection & Native SimConnect Warp
 
 You can change your departure or arrival stand at any time:
-- **From the Left Sidebar**: Click the **large Stand badge** (e.g., `A 41` or `B 214`) or the stand pill in the ATC Taxi Clearance card to open the **Terminal / Gate Selector** modal (stands are organized by Terminal, Gate Prefix, Cargo Apron, Military Apron `(Mil)`, and GA Apron).
+- **From the Left Sidebar**: Click the **large Stand badge** (e.g., `A 41` or `B 214`) or the stand pill in the ATC Taxi Clearance card to open the **Terminal / Gate Selector** modal (stands are organized by Terminal, Gate Prefix, Cargo Apron, Military Apron `(Mil)`, and GA Apron). The MSFS stand number comes first; when your GSX profile or scenery uses another name, both are shown, for example `STAND 218 (Gate C25)`.
 - **Directly on the Lido Map**:
   - **Left-Click** any stand tag on the map to open the stand action menu (**Select Stand** or **Reposition Aircraft Here (Warp)**).
 - **Native SimConnect Reposition (`Warp`) Fallback**:
@@ -149,8 +151,10 @@ The **ATC TAXI CLEARANCE** card on the left sidebar displays your ground route a
 - **Arrival Sequence**:
   - `[Runway Dropdown Pill (e.g., RWY 07R ▾)]` ➔ `[EXIT : C2]` ➔ `[Taxiway Pills (e.g., W1, F3, E5, S, M, INN 5)]` ➔ `[Stand Pill]`
 - **Interactive Taxiway Route Editing (Click on Map or Sidebar — Ideal for VATSIM / IVAO / VR)**:
-  - **Click any Taxiway Badge on the Lido Map**: Starts or appends that taxiway to your custom taxi clearance—acting as an instant visual notepad in the cockpit or VR while simultaneously recalculating the green A* route through your selected taxiways!
-  - **Click any Taxiway Pill in the Sidebar (`×` hover)**: Removes that taxiway from your route.
+  - **Click any Taxiway Badge on the Lido Map**: Adds that taxiway to your custom taxi clearance, in the order you click, and recalculates the green route through your picks. The badge turns green; click it again to remove it.
+  - **Click any Taxiway Pill in the Sidebar**: Removes that exact step from your route.
+  - **Amber `!`**: the taxiway cannot be used on this route. It stays visible until you remove it.
+  - Your picks are kept when you change runway, and BeyondATC / SayIntentions.AI no longer overwrite them until you press **`Auto`**.
   - **`Auto` & `Clear` Header Buttons**: Click **`Clear`** to clear all intermediate taxiways and click your ATC taxi instructions step-by-step on the map, or click **`Auto`** to return to automatic A* shortest-path routing.
 - **Changing the Active Runway**:
   - Click the **`RWY XX ▾`** dropdown pill (or click any runway threshold circle directly on the Lido chart) to switch runways. Selecting a different runway immediately recalculates the taxi route and updates the chart.
@@ -191,18 +195,18 @@ At the bottom of the left sidebar, the **TRAFFIC & STAND STATUS** card monitors 
 
 ---
 
-## 10. MSFS 2024 EFB App, In-Game Toolbar Panel (`GATEFINDER V2.1.3`), VR & Fenix EFB
+## 10. MSFS 2024 EFB App, In-Game Toolbar Panel (`GATEFINDER V2.1.5`), VR & Fenix EFB
 
 ### 1. Native MSFS 2024 Tablet EFB Integration
 - When installed into your MSFS 2024 Community folder, GateFinder appears as a **dedicated native app icon directly inside the MSFS 2024 EFB tablet** (`GateFinder`), featuring a tailored cockpit tablet layout and full real-time synchronization with the desktop app.
 
 ### 2. Fenix A320 Family Cockpit EFB Integration (`A319` / `A320` / `A321`)
-- Enable **Enable GateFinder app on Fenix A320 series EFB tablet** in Settings (and click **Install Panel**).
+- Enable **Enable GateFinder app on Fenix A320 series EFB tablet** in Settings (and click **Install Fenix EFB**).
 - GateFinder appears directly on the **Fenix tablet home screen** (both Captain and First Officer EFBs) and behaves like a native Fenix app (respecting the Fenix Home button and tablet power/boot states).
 
 ### 3. MSFS In-Game Toolbar Panel (MSFS 2020 & 2024 — 2D & VR)
 1. Load a flight in **MSFS 2020** or **MSFS 2024**.
-2. Open the **MSFS Top Toolbar** and click the **GateFinder** icon (`GATEFINDER V2.1.3`).
+2. Open the **MSFS Top Toolbar** and click the **GateFinder** icon (`GATEFINDER V2.1.5`).
 3. **VR & Cockpit Ergonomics**:
    - Features the same resizable & collapsible left sidebar (`◀` / `▶` green splitter handle for Full-Width Map mode), full-airport default centering, interactive taxiway builder, GSX Pro confirmation toast, and `Follow + Hdg Up` Lido vector map as the desktop app, with enlarged hitboxes for VR controllers and head-tracked cursors.
 
@@ -210,10 +214,11 @@ At the bottom of the left sidebar, the **TRAFFIC & STAND STATUS** card monitors 
 
 ## 11. External Tablet & Smartphone Web EFB (QR Code)
 
-You can use GateFinder V2.1.3 on an external **iPad, Android tablet, or smartphone** over your local Wi-Fi network:
-1. Open **Settings** in the GateFinder desktop app and click **Open Tablet / Web EFB (QR Code)** (or scan the QR code displayed in the modal).
-2. Your tablet or phone browser will open `http://<YOUR_PC_LAN_IP>:8420/efb` with the full interactive GateFinder V2.1.3 Lido EFB synchronized in real time.
-3. **Important Note for VPN Users (ProtonVPN, NordVPN, etc.)**:
+You can use GateFinder V2.1.5 on an external **iPad, Android tablet, or smartphone** over your local Wi-Fi network:
+1. Open **Settings** in the GateFinder desktop app and click **QR Code** (or **Copy URL**). **Open Web EFB** opens the page on the PC itself.
+2. Your tablet or phone browser will open `http://<YOUR_PC_LAN_IP>:8420/efb` with the full interactive GateFinder V2.1.5 Lido EFB synchronized in real time.
+3. Use the address GateFinder gives you: the web server refuses requests coming from other websites.
+4. **Important Note for VPN Users (ProtonVPN, NordVPN, etc.)**:
    - GateFinder automatically detects your PC's physical Wi-Fi/Ethernet LAN IP (`192.168.x.x`) even if a VPN is running on your PC.
    - However, if a **VPN app is active on your tablet or smartphone**, the mobile VPN may block local Wi-Fi (`192.168.x.x`) traffic. Either enable **"Allow LAN connections"** (Split Tunneling) in your mobile VPN settings or disconnect the VPN on your tablet/phone while using the Web EFB.
 
@@ -256,7 +261,7 @@ You can use GateFinder V2.1.3 on an external **iPad, Android tablet, or smartpho
 | **GSX Profile Path** | Path to your FSDreamTeam GSX `.ini` airport profiles (`%APPDATA%\Virtuali\GSX\MSFS`). Click **Auto-Detect** to locate automatically. |
 | **Primary Community Folder** | Path to your primary MSFS `Community` folder. |
 | **Secondary / MSFS 2024 Folder** | Optional path to a second `Community` folder (if you have both MSFS 2020 and MSFS 2024 installed). |
-| **MSFS In-Game Toolbar Panel & EFB** | Click **Install Panel** or **Uninstall Panel** to add or remove `gatefinder-ingame-panel` (`GATEFINDER V2.1.3`) from your Community folder(s). |
+| **MSFS In-Game Toolbar Panel & EFB** | Click **Install MSFS EFB** or **Uninstall MSFS EFB** to add or remove `gatefinder-ingame-panel` (`GATEFINDER V2.1.5`) from your Community folder(s). |
 | **Uninstall GateFinder** *(Red Button)* | Completely removes the MSFS In-Game Panel & EFB hooks from all Community folders, cleans up `exe.xml` auto-start entries, and prepares GateFinder for removal. |
 
 ---

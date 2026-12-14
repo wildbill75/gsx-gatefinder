@@ -5,6 +5,7 @@ Add-on pour MSFS 2020 / 2024 qui affiche les taxiways et le chemin vers la bonne
 ## Façon de travailler
 - Parler **français** (des demandes en anglais sont possibles).
 - Ne pas écraser le travail déjà publié : partir de la 2.1.5 de ce dépôt.
+- **Aucune mise à jour automatique ni release GitHub** (décidé le 2026-12-14) : les mises à jour passent par flightsim.to, qui les compte dans les téléchargements.
 - À **chaque compilation**, livrer un exécutable **et** un installeur classique dans `GateFinder_V<version>\`. `build_release.py` crée aussi `GateFinder_V<version>.zip`, l'archive à publier sur flightsim.to (liste explicite, sans réglages ni caches personnels).
 - Commit et push seulement sur demande.
 - Ne rien modifier dans l'installation de l'utilisateur (simulateur, dossiers GSX et Community, application en cours) sans accord.
@@ -33,4 +34,3 @@ Sélection des taxiways, itinéraire coupé avec la mauvaise piste, blocage au c
 1. Compléter `airlines_terminals.json` pour les aéroports de l'utilisateur, avec les sources. Stansted EGSS est fait (2026-12-14), LFRS ensuite.
 2. Plus tard : icône de l'EFB Fenix qui disparaît puis revient (retour au menu Home), à mettre si possible dans ses favoris (il manque une capture ou un choix) ; anti-rebond ou clic droit sur les taxiways (un double-clic s'annule) ; points 4 et 7 du rapport de bug sur l'édition des taxiways à revérifier.
 3. Constaté, non demandé : un profil GSX partiel enregistré par l'utilisateur fait que GateFinder ne voit que ces postes.
-4. `README.md` et `USER_MANUAL.md` ne sont pas à jour avec la 2.1.5.

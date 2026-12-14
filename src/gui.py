@@ -16,8 +16,6 @@ import math
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
-# Temporarily disabled in V2.1.5 so users update manually via Flightsim.to (flip to True to re-enable)
-ENABLE_GITHUB_AUTO_UPDATER = False
 
 
 def _clean_terminal_label(raw_term):
@@ -2258,24 +2256,6 @@ class LidoVectorChart(ctk.CTkFrame):
         self.btn_zoom_in = ctk.CTkButton(self.header_bar, text="+", width=36, command=lambda: self.zoom_by(0.75), **btn_cfg)
         self.btn_zoom_in.pack(side="right", padx=4, pady=8)
 
-        self.btn_updater = ctk.CTkButton(
-            self.header_bar,
-            text="No update available",
-            height=32,
-            width=154,
-            corner_radius=8,
-            fg_color="#232730",
-            hover_color="#2B303B",
-            border_width=0,
-            text_color="#64748B",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_updater_click
-        )
-        self._updater_tooltip = Tooltip(self.btn_updater, "GateFinder is up to date. Click to check GitHub Releases.")
-        if ENABLE_GITHUB_AUTO_UPDATER:
-            self.btn_updater.pack(side="left", padx=(4, 6), pady=8)
-            self.sync_updater_state()
-
         # Main Vector Drawing Canvas
         self.canvas = tkinter.Canvas(self, bg="#0B1120", highlightthickness=0, cursor="arrow")
         self.canvas.pack(fill="both", expand=True, padx=2, pady=2)
@@ -2875,81 +2855,6 @@ class LidoVectorChart(ctk.CTkFrame):
             if self.lbl_collapsed_apt_title.winfo_ismapped():
                 self.lbl_collapsed_apt_title.pack_forget()
 
-    def _on_updater_click(self):
-        if self.app_ref and hasattr(self.app_ref, "on_updater_button_clicked"):
-            self.app_ref.on_updater_button_clicked()
-
-    def sync_updater_state(self):
-        if not ENABLE_GITHUB_AUTO_UPDATER:
-            if hasattr(self, "btn_updater") and self.btn_updater.winfo_exists() and self.btn_updater.winfo_ismapped():
-                self.btn_updater.pack_forget()
-            return
-        if not hasattr(self, "btn_updater") or not self.btn_updater.winfo_exists():
-            return
-        app = self.app_ref
-        st = getattr(app, "_updater_state", "up_to_date") if app else "up_to_date"
-        tag = getattr(app, "_updater_tag", "") if app else ""
-        pct = int(getattr(app, "_updater_pct", 0) or 0) if app else 0
-        compact = (getattr(self, "_updater_btn_mode", "full") == "compact")
-
-        if st == "available":
-            txt = f"Update {tag}" if compact else f"Update {tag} available"
-            w_px = 126 if compact else 178
-            self.btn_updater.configure(
-                text=txt, width=w_px, state="normal",
-                fg_color="#0A86C2", hover_color="#0A6E9E", text_color="#FFFFFF"
-            )
-            if hasattr(self, "_updater_tooltip") and self._updater_tooltip:
-                self._updater_tooltip.text = f"Click to automatically download and install GateFinder {tag}."
-        elif st == "downloading":
-            txt = f"Updating {pct}%..."
-            self.btn_updater.configure(
-                text=txt, width=138 if compact else 160, state="disabled",
-                fg_color="#0A6E9E", hover_color="#0A6E9E", text_color="#FFFFFF"
-            )
-        elif st == "installing":
-            self.btn_updater.configure(
-                text="Restarting...", width=126 if compact else 148, state="disabled",
-                fg_color="#0A6E9E", hover_color="#0A6E9E", text_color="#FFFFFF"
-            )
-        elif st == "checking":
-            txt = "Checking..." if compact else "Checking updates..."
-            self.btn_updater.configure(
-                text=txt, width=116 if compact else 154, state="disabled",
-                fg_color="#232730", hover_color="#2B303B", text_color="#94A3B8"
-            )
-        else:
-            txt = "Up to date" if compact else "No update available"
-            self.btn_updater.configure(
-                text=txt, width=110 if compact else 154, state="normal",
-                fg_color="#232730", hover_color="#2B303B", text_color="#64748B"
-            )
-            if hasattr(self, "_updater_tooltip") and self._updater_tooltip:
-                self._updater_tooltip.text = "GateFinder is up to date. Click to check GitHub Releases."
-
-    def _adapt_header_bar_layout(self, width_px):
-        if not ENABLE_GITHUB_AUTO_UPDATER:
-            return
-        if not hasattr(self, "btn_updater") or not self.btn_updater.winfo_exists():
-            return
-        logical_w = float(width_px) / self._get_canvas_scale()
-        if logical_w >= 990:
-            mode = "full"
-        elif logical_w >= 860:
-            mode = "compact"
-        else:
-            mode = "hidden"
-        prev_mode = getattr(self, "_updater_btn_mode", None)
-        self._updater_btn_mode = mode
-        if mode == "hidden":
-            if self.btn_updater.winfo_ismapped():
-                self.btn_updater.pack_forget()
-        else:
-            if prev_mode != mode:
-                self.sync_updater_state()
-            if not self.btn_updater.winfo_ismapped():
-                self.btn_updater.pack(side="left", padx=(4, 6), pady=8)
-
     def _deferred_resize_redraw(self):
         self._resize_redraw_after_id = None
         if not self.winfo_exists():
@@ -2965,7 +2870,6 @@ class LidoVectorChart(ctk.CTkFrame):
         if getattr(self, "_last_canvas_size", None) == cur_sz:
             return
         self._last_canvas_size = cur_sz
-        self._adapt_header_bar_layout(event.width)
         if not self._initial_fit_done and self.airport_data:
             if self.follow_aircraft:
                 self._apply_smart_follow_camera(snap=True)
@@ -5138,13 +5042,6 @@ class GUIApp(ctk.CTk):
         self.bind("<FocusIn>", self._on_window_focus_in)
         self.bind("<Configure>", self._on_root_configure)
         
-        self._updater_state = "up_to_date"
-        self._updater_tag = ""
-        self._updater_download_url = ""
-        self._updater_html_url = ""
-        self._updater_asset_type = ""
-        self._updater_pct = 0
-
         self.create_widgets()
         
         self.last_flight_data = None
@@ -5169,11 +5066,6 @@ class GUIApp(ctk.CTk):
         self._changelog_modal_dlg = None
         self._changelog_defer_count = 0
         self.check_sync_loop()
-        
-        # Check for updates in background (disabled when ENABLE_GITHUB_AUTO_UPDATER is False)
-        if ENABLE_GITHUB_AUTO_UPDATER:
-            import threading
-            threading.Thread(target=self.check_for_updates, daemon=True).start()
         
         # Check if setup is needed
         if not has_sb_user:
@@ -5795,328 +5687,6 @@ class GUIApp(ctk.CTk):
         except Exception:
             pass
 
-    def _refresh_updater_buttons(self):
-        if not ENABLE_GITHUB_AUTO_UPDATER:
-            hdr_btn = getattr(self, "btn_header_updater", None)
-            if hdr_btn and hdr_btn.winfo_exists() and hdr_btn.winfo_ismapped():
-                hdr_btn.pack_forget()
-            return
-        has_chart = bool(getattr(self, "vector_chart", None) and self.vector_chart.winfo_exists())
-        if has_chart and hasattr(self.vector_chart, "sync_updater_state"):
-            self.vector_chart.sync_updater_state()
-        hdr_btn = getattr(self, "btn_header_updater", None)
-        if hdr_btn and hdr_btn.winfo_exists():
-            st = getattr(self, "_updater_state", "up_to_date")
-            tag = getattr(self, "_updater_tag", "")
-            pct = int(getattr(self, "_updater_pct", 0) or 0)
-            if not has_chart and st in ("available", "downloading", "installing"):
-                if st == "available":
-                    hdr_btn.configure(
-                        text=f"Update {tag} available", state="normal",
-                        fg_color="#0A86C2", hover_color="#0A6E9E", text_color="#FFFFFF"
-                    )
-                elif st == "downloading":
-                    hdr_btn.configure(
-                        text=f"Updating {pct}%...", state="disabled",
-                        fg_color="#0A6E9E", hover_color="#0A6E9E", text_color="#FFFFFF"
-                    )
-                else:
-                    hdr_btn.configure(
-                        text="Restarting...", state="disabled",
-                        fg_color="#0A6E9E", hover_color="#0A6E9E", text_color="#FFFFFF"
-                    )
-                if not hdr_btn.winfo_ismapped():
-                    hdr_btn.pack(side="right", padx=6, pady=12)
-            else:
-                if hdr_btn.winfo_ismapped():
-                    hdr_btn.pack_forget()
-
-    def on_updater_button_clicked(self):
-        if not ENABLE_GITHUB_AUTO_UPDATER:
-            return
-        st = getattr(self, "_updater_state", "up_to_date")
-        if st in ("checking", "downloading", "installing"):
-            return
-        if st == "available":
-            self.start_github_self_update()
-            return
-        import threading
-        self._updater_state = "checking"
-        self._refresh_updater_buttons()
-        threading.Thread(target=lambda: self.check_for_updates(manual=True), daemon=True).start()
-
-    def check_for_updates(self, manual=False):
-        if not ENABLE_GITHUB_AUTO_UPDATER:
-            return
-        import urllib.request
-        import json
-        current_ver = "2.1.5"
-        t0 = time.monotonic()
-        found_update = False
-        found_tag = ""
-        dl_url = ""
-        asset_kind = ""
-        html_url = "https://github.com/wildbill75/gsx-gatefinder/releases/latest"
-
-        def _parse_ver(v_str):
-            m = re.findall(r"\d+", str(v_str or ""))
-            if not m:
-                return (0,)
-            return tuple(int(x) for x in m[:4])
-
-        try:
-            req = urllib.request.Request(
-                "https://api.github.com/repos/wildbill75/gsx-gatefinder/releases/latest",
-                headers={
-                    "User-Agent": "GateFinder-Updater/2.1.5",
-                    "Accept": "application/vnd.github+json",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=6) as response:
-                data = json.loads(response.read().decode("utf-8", errors="ignore"))
-                latest_tag = str(data.get("tag_name") or "").strip()
-                html_url = str(data.get("html_url") or html_url).strip()
-                if latest_tag and _parse_ver(latest_tag) > _parse_ver(current_ver):
-                    found_update = True
-                    found_tag = latest_tag if latest_tag.upper().startswith("V") else f"V{latest_tag}"
-                    assets = data.get("assets") or []
-                    for a in assets:
-                        aname = str(a.get("name") or "").lower()
-                        burl = str(a.get("browser_download_url") or "").strip()
-                        if burl and aname.endswith(".zip"):
-                            dl_url = burl
-                            asset_kind = "zip"
-                            break
-                    if not dl_url:
-                        for a in assets:
-                            aname = str(a.get("name") or "").lower()
-                            burl = str(a.get("browser_download_url") or "").strip()
-                            if burl and aname.endswith(".exe"):
-                                dl_url = burl
-                                asset_kind = "exe"
-                                break
-        except Exception as e:
-            print("Update check failed:", e)
-
-        if manual:
-            elapsed = time.monotonic() - t0
-            if elapsed < 0.45:
-                time.sleep(0.45 - elapsed)
-
-        def _apply_ui():
-            if found_update:
-                self._updater_state = "available"
-                self._updater_tag = found_tag
-                self._updater_download_url = dl_url
-                self._updater_asset_type = asset_kind
-                self._updater_html_url = html_url
-            else:
-                self._updater_state = "up_to_date"
-                self._updater_tag = ""
-                self._updater_download_url = ""
-                self._updater_asset_type = ""
-            self._refresh_updater_buttons()
-
-        self.after(0, _apply_ui)
-
-    def start_github_self_update(self):
-        if getattr(self, "_updater_state", "") in ("downloading", "installing"):
-            return
-        dl_url = str(getattr(self, "_updater_download_url", "") or "").strip()
-        html_url = str(getattr(self, "_updater_html_url", "") or "https://github.com/wildbill75/gsx-gatefinder/releases/latest").strip()
-        asset_kind = str(getattr(self, "_updater_asset_type", "") or "").strip()
-
-        if not dl_url:
-            import webbrowser
-            webbrowser.open(html_url)
-            return
-
-        if not getattr(sys, "frozen", False):
-            messagebox.showinfo(
-                "Development Mode",
-                "Self-updating binary replacement is active in the compiled GateFinder.exe build.\nOpening release page in browser."
-            )
-            import webbrowser
-            webbrowser.open(html_url)
-            return
-
-        self._updater_state = "downloading"
-        self._updater_pct = 0
-        self._refresh_updater_buttons()
-
-        import threading
-
-        def _dl_worker():
-            import tempfile
-            import zipfile
-            import shutil
-            import subprocess
-            import urllib.request
-
-            staging_dir = os.path.join(tempfile.gettempdir(), f"GateFinder_Update_{os.getpid()}")
-            try:
-                if os.path.exists(staging_dir):
-                    shutil.rmtree(staging_dir, ignore_errors=True)
-                os.makedirs(staging_dir, exist_ok=True)
-
-                dl_file = os.path.join(staging_dir, "release_pkg.zip" if asset_kind == "zip" else "GateFinder.exe")
-                req = urllib.request.Request(dl_url, headers={"User-Agent": "GateFinder-Updater/2.1.5"})
-                with urllib.request.urlopen(req, timeout=30) as resp, open(dl_file, "wb") as out_f:
-                    total_sz = int(resp.headers.get("Content-Length") or 0)
-                    read_sz = 0
-                    last_ui_pct = -1
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        read_sz += len(chunk)
-                        if total_sz > 0:
-                            pct = min(99, int((read_sz * 100) / total_sz))
-                            if pct != last_ui_pct and (pct - last_ui_pct >= 2 or pct >= 99):
-                                last_ui_pct = pct
-                                self._updater_pct = pct
-                                self.after(0, self._refresh_updater_buttons)
-
-                payload_dir = os.path.join(staging_dir, "payload")
-                os.makedirs(payload_dir, exist_ok=True)
-
-                if asset_kind == "zip":
-                    with zipfile.ZipFile(dl_file, "r") as zf:
-                        bad_member = zf.testzip()
-                        if bad_member is not None:
-                            raise RuntimeError(f"Corrupted archive entry: {bad_member}")
-                        zf.extractall(payload_dir)
-                    # Unwrap single top-level directory if present (e.g. GateFinder_V2.0.6/GateFinder.exe)
-                    if not os.path.isfile(os.path.join(payload_dir, "GateFinder.exe")):
-                        for root_d, _dirs, files in os.walk(payload_dir):
-                            if "GateFinder.exe" in files:
-                                payload_dir = root_d
-                                break
-                else:
-                    shutil.copy2(dl_file, os.path.join(payload_dir, "GateFinder.exe"))
-
-                new_exe_candidate = os.path.join(payload_dir, "GateFinder.exe")
-                if not os.path.isfile(new_exe_candidate) or os.path.getsize(new_exe_candidate) < 1024 * 1024:
-                    raise RuntimeError("Update package does not contain a valid GateFinder.exe.")
-
-                # Strictly protect user configuration & session files
-                for protected_name in ("settings.json", "last_flight_session.json"):
-                    prot_p = os.path.join(payload_dir, protected_name)
-                    if os.path.exists(prot_p):
-                        try:
-                            os.remove(prot_p)
-                        except Exception:
-                            pass
-
-                # Sync updated MSFS In-Game Panel to installed Community folders if present
-                staged_panel = os.path.join(payload_dir, "MSFS_Package", "gatefinder-ingame-panel")
-                if not os.path.isdir(staged_panel):
-                    staged_panel = os.path.join(payload_dir, "gatefinder-ingame-panel")
-                if os.path.isdir(staged_panel):
-                    for cfg_k in ("msfs_community_path", "msfs_community2024_path"):
-                        comm_dir = str(self.config.settings.get(cfg_k) or "").strip()
-                        if comm_dir and os.path.isdir(comm_dir):
-                            target_panel = os.path.join(comm_dir, "gatefinder-ingame-panel")
-                            if os.path.isdir(target_panel):
-                                try:
-                                    shutil.copytree(staged_panel, target_panel, dirs_exist_ok=True)
-                                except Exception:
-                                    pass
-
-                install_dir = os.path.dirname(os.path.abspath(sys.executable))
-                exe_name = os.path.basename(sys.executable) or "GateFinder.exe"
-                bat_path = os.path.join(staging_dir, "apply_update.bat")
-                bat_content = (
-                    "@echo off\r\n"
-                    "setlocal\r\n"
-                    "set \"_PYI_APPLICATION_HOME_DIR=\"\r\n"
-                    "set \"_PYI_ARCHIVE_FILE=\"\r\n"
-                    "set \"_PYI_PARENT_PROCESS_LEVEL=\"\r\n"
-                    "set \"_PYI_SPLASH_IPC=\"\r\n"
-                    "set \"_MEIPASS=\"\r\n"
-                    "set \"_MEIPASS2=\"\r\n"
-                    "set \"TCL_LIBRARY=\"\r\n"
-                    "set \"TK_LIBRARY=\"\r\n"
-                    "set \"PYINSTALLER_RESET_ENVIRONMENT=1\"\r\n"
-                    "set \"SRC=%~1\"\r\n"
-                    "set \"DST=%~2\"\r\n"
-                    "set \"EXE=%~3\"\r\n"
-                    "set /a TRIES=0\r\n"
-                    ":WAITLOCK\r\n"
-                    "set /a TRIES+=1\r\n"
-                    "copy /Y \"%SRC%\\GateFinder.exe\" \"%DST%\\%EXE%\" >nul 2>&1\r\n"
-                    "if not errorlevel 1 goto SWAPPED\r\n"
-                    # Exe still locked: after 45 tries relaunch the old version, copy nothing else
-                    "if %TRIES% GEQ 45 goto RELAUNCH\r\n"
-                    "ping 127.0.0.1 -n 2 >nul\r\n"
-                    "goto WAITLOCK\r\n"
-                    ":SWAPPED\r\n"
-                    # The user's own chart cache is kept; the packaged one only seeds a missing cache
-                    "set \"KEEP=\"\r\n"
-                    "if exist \"%DST%\\taxi_charts_cache.json\" set \"KEEP=taxi_charts_cache.json\"\r\n"
-                    "robocopy \"%SRC%\" \"%DST%\" /E /XF settings.json last_flight_session.json GateFinder.exe %KEEP% >nul 2>&1\r\n"
-                    ":RELAUNCH\r\n"
-                    "start \"\" /D \"%DST%\" \"%DST%\\%EXE%\"\r\n"
-                    "start /b \"\" cmd /c \"ping 127.0.0.1 -n 3 >nul & rmdir /S /Q \"\"%~dp0\"\"\"\r\n"
-                    "exit /b 0\r\n"
-                )
-                with open(bat_path, "w", encoding="utf-8", newline="") as bf:  # the script already holds CRLF
-                    bf.write(bat_content)
-
-                def _launch_swap_and_exit():
-                    self._updater_state = "installing"
-                    self._refresh_updater_buttons()
-                    self.update_idletasks()
-                    try:
-                        self._save_window_geometry()
-                    except Exception:
-                        pass
-                    clean_env = {}
-                    old_mei = os.path.normcase(str(getattr(sys, "_MEIPASS", "") or "")).rstrip("\\/")
-                    for ek, ev in os.environ.items():
-                        eku = ek.upper()
-                        if eku.startswith(("_PYI", "_MEI", "PYINSTALLER_")) or eku in ("TCL_LIBRARY", "TK_LIBRARY"):
-                            continue
-                        if eku == "PATH" and old_mei:
-                            parts = [
-                                p for p in str(ev).split(os.pathsep)
-                                if p and os.path.normcase(p.rstrip("\\/")) != old_mei
-                            ]
-                            clean_env[ek] = os.pathsep.join(parts)
-                        else:
-                            clean_env[ek] = ev
-                    clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-                    try:
-                        import ctypes
-                        ctypes.windll.kernel32.SetDllDirectoryW(None)
-                    except Exception:
-                        pass
-                    subprocess.Popen(
-                        ["cmd.exe", "/c", bat_path, payload_dir, install_dir, exe_name],
-                        cwd=install_dir,
-                        env=clean_env,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
-                        close_fds=True,
-                    )
-                    try:
-                        t_icon = getattr(self, "_tray_icon", None)
-                        if t_icon is not None:
-                            t_icon.stop()
-                    except Exception:
-                        pass
-                    self.after(120, lambda: os._exit(0))
-
-                self.after(0, _launch_swap_and_exit)
-            except Exception as err_upd:
-                def _on_upd_err(msg=str(err_upd)):
-                    self._updater_state = "available"
-                    self._refresh_updater_buttons()
-                    messagebox.showerror("Update Failed", f"Automatic update could not complete:\n{msg}")
-                self.after(0, _on_upd_err)
-
-        threading.Thread(target=_dl_worker, daemon=True).start()
-
     def _get_cached_bold_font(self, size: int):
         cache = getattr(self, "_cached_hdr_fonts", None)
         if cache is None:
@@ -6323,14 +5893,6 @@ class GUIApp(ctk.CTk):
             command=self.fetch_simbrief
         )
         self.btn_import.pack(side="right", padx=6, pady=12)
-
-        self.btn_header_updater = ctk.CTkButton(
-            self.header_frame, text="Update available", width=180, height=46,
-            fg_color="#0A86C2", hover_color="#0A6E9E", border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self.on_updater_button_clicked
-        )
 
         # Left/Center SimBrief OFP Summary Pill Container (fixed 46px height when empty so header never stretches vertically)
         self.flight_strip_frame = ctk.CTkFrame(self.header_frame, fg_color="transparent", height=46, width=1)
@@ -10710,14 +10272,12 @@ class GUIApp(ctk.CTk):
                 is_arrival=(self.active_phase == "arrival"),
                 can_edit=(self.active_phase == "arrival") or not bool(result.get("is_airborne", False))
             )
-            self._refresh_updater_buttons()
         else:
             if not preserve_camera:
                 self.vector_chart.follow_aircraft = False
                 self.vector_chart.heading_up = False
                 self.vector_chart.view_mode = "route"
                 self.vector_chart._update_theme_buttons()
-            self._refresh_updater_buttons()
 
         self.vector_chart.set_simconnect_status(getattr(self, "_current_simconnect_status_txt", "SimConnect Standby"))
 

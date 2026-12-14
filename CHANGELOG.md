@@ -32,7 +32,6 @@
 - Fixed a memory leak that grew for as long as GateFinder was running.
 - Airline logos no longer disappear from the app header.
 - Fixed a crash when repositioning to a gate without coordinates.
-- From this version on, the built-in updater keeps your downloaded taxi charts and no longer leaves a half-installed update if GateFinder is still running.
 
 ### 🔒 Security
 - The built-in web server now refuses requests coming from other websites open in your browser.
@@ -41,6 +40,7 @@
 
 ### 📦 Installation
 - **New:** a classic installer (English / French), no administrator rights needed. Updating an installed version keeps your settings.
+- GateFinder does not update itself: new versions are published on flightsim.to.
 - **After updating,** reinstall the in-sim panel from GateFinder (**Install MSFS EFB** and, if you use it, **Install Fenix EFB**), then restart your flight.
 
 ---

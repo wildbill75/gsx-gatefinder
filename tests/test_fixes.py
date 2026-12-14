@@ -1,7 +1,6 @@
-"""Regression checks for four confirmed bugs. Usage: python -B tests/test_fixes.py
+"""Regression checks for confirmed bugs and decisions. Usage: python -B tests/test_fixes.py
 Works only in temporary folders: no server, no SimConnect, no real GSX or install folder."""
-import ast, ctypes, os, subprocess, sys, tempfile, threading, traceback
-from ctypes import wintypes
+import os, sys, threading
 from unittest.mock import MagicMock
 
 repo = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,76 +28,17 @@ def get(path):
         return f.read()
 
 
-# ---------------------------------------------------------------- 2 and 3. updater script
-def updater_script():
-    tree = ast.parse(open(os.path.join(src, "gui.py"), encoding="utf-8").read())
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "bat_content" for t in n.targets):
-            bat = ast.literal_eval(n.value)
-            break
-    out = []
-    for line in bat.split("\r\n"):
-        if line.startswith('start ""'):
-            line = 'echo yes>"%DST%\\relaunched.txt"'     # do not really start an app
-        elif line.startswith("start /b"):
-            continue                                       # do not delete the temp folder
-        out.append(line.replace("LSS 45", "LSS 2").replace("GEQ 45", "GEQ 2"))
-    return "\r\n".join(out)
+# ---------------------------------------------------------------- no self-update
+def no_self_update():
+    """Updates are downloaded from flightsim.to only: the app must not look for or install one itself."""
+    for name in os.listdir(src):
+        if name.endswith(".py"):
+            text = open(os.path.join(src, name), encoding="utf-8").read()
+            for marker in ("releases/latest", "api.github.com", "self_update", "check_for_updates"):
+                assert marker not in text, f"{name} contains {marker}"
 
 
-def run_updater(d, locked, user_has_cache):
-    s, t = os.path.join(d, "payload"), os.path.join(d, "install")
-    put(os.path.join(s, "GateFinder.exe"), "new-exe")
-    put(os.path.join(s, "data.txt"), "new-data")
-    put(os.path.join(s, "taxi_charts_cache.json"), "release-cache-longer")
-    put(os.path.join(t, "GateFinder.exe"), "old-exe")
-    put(os.path.join(t, "data.txt"), "old")
-    if user_has_cache:
-        put(os.path.join(t, "taxi_charts_cache.json"), "user-cache")
-    bat = os.path.join(d, "apply_update.bat")
-    with open(bat, "w", newline="") as f:
-        f.write(updater_script())
-    handle = None
-    if locked:                                             # exclusive handle, like a running exe
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateFileW.restype = wintypes.HANDLE
-        handle = k32.CreateFileW(os.path.join(t, "GateFinder.exe"), 0xC0000000, 0, None, 3, 0, None)
-        assert handle != wintypes.HANDLE(-1).value, "could not lock"
-    try:
-        subprocess.run(["cmd.exe", "/c", bat, s, t, "GateFinder.exe"], timeout=60,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    finally:
-        if handle:
-            k32.CloseHandle(wintypes.HANDLE(handle))
-    return t
-
-
-def update_keeps_user_cache():
-    with tempfile.TemporaryDirectory() as d:
-        t = run_updater(d, locked=False, user_has_cache=True)
-        assert get(os.path.join(t, "taxi_charts_cache.json")) == "user-cache", "user cache overwritten"
-        assert get(os.path.join(t, "GateFinder.exe")) == "new-exe"
-        assert get(os.path.join(t, "data.txt")) == "new-data"
-        assert os.path.exists(os.path.join(t, "relaunched.txt"))
-
-
-def update_seeds_missing_cache():
-    with tempfile.TemporaryDirectory() as d:
-        t = run_updater(d, locked=False, user_has_cache=False)
-        assert get(os.path.join(t, "taxi_charts_cache.json")) == "release-cache-longer"
-
-
-def update_aborts_when_exe_locked():
-    with tempfile.TemporaryDirectory() as d:
-        t = run_updater(d, locked=True, user_has_cache=True)
-        assert get(os.path.join(t, "data.txt")) == "old", "other files copied although exe not replaced"
-        assert get(os.path.join(t, "GateFinder.exe")) == "old-exe"
-        assert os.path.exists(os.path.join(t, "relaunched.txt")), "old app not relaunched"
-
-
-check("2a mise a jour: cache utilisateur conserve", update_keeps_user_cache)
-check("2b mise a jour: cache fourni si absent", update_seeds_missing_cache)
-check("3  mise a jour: abandon si exe verrouille", update_aborts_when_exe_locked)
+check("2  aucune mise a jour automatique", no_self_update)
 
 
 # ---------------------------------------------------------------- 4. sidebar without route
