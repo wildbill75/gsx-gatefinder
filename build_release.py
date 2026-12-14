@@ -1,5 +1,6 @@
 """Compile GateFinder and collect the release in GateFinder_V<version>/:
-the portable application (GateFinder.exe and its files) and the classic installer.
+the portable application (GateFinder.exe and its files) and the classic installer,
+plus GateFinder_V<version>.zip, the archive to upload to flightsim.to.
 
     python build_release.py [--seed-zip <previous release zip>]
 
@@ -86,6 +87,31 @@ def extract_seed(seed_zip, seed_dir):
     return names
 
 
+def make_release_zip(out_dir, version):
+    """Zips what gets published. Explicit list: a portable copy run from the release folder leaves
+    settings, the last flight, logs and caches there, and none of that may be shared."""
+    top = f"GateFinder_V{version}"
+    zip_path = os.path.join(ROOT, f"{top}.zip")
+    panel = os.path.join(out_dir, "gatefinder-ingame-panel")
+    logos = os.path.join(out_dir, "cache", "airline_logos")
+    entries = [(os.path.join(out_dir, n), n)
+               for n in ["GateFinder.exe", f"GateFinder_Setup_V{version}.exe", *COMPANION_FILES]]
+    entries += [(p, "cache/airline_logos/" + os.path.basename(p))
+                for p in sorted(glob.glob(os.path.join(logos, "*.png")))]
+    # The panel is shipped twice, as in earlier releases: unzipping over an old copy must replace
+    # MSFS_Package too, which GateFinder looks at first
+    for folder, _, files in sorted(os.walk(panel)):
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            rel = os.path.relpath(path, panel).replace(os.sep, "/")
+            entries += [(path, f"gatefinder-ingame-panel/{rel}"),
+                        (path, f"MSFS_Package/gatefinder-ingame-panel/{rel}")]
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for path, name in entries:
+            z.write(path, f"{top}/{name}")
+    return zip_path
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed-zip")
@@ -125,6 +151,8 @@ def main():
     print("== Termine:", out_dir)
     for path in sorted(glob.glob(os.path.join(out_dir, "*.exe"))):
         print(f"   {os.path.basename(path)}  ({os.path.getsize(path) / 1048576:.1f} Mo)")
+    zip_path = make_release_zip(out_dir, version)
+    print(f"   {os.path.basename(zip_path)}  ({os.path.getsize(zip_path) / 1048576:.1f} Mo)")
 
 
 if __name__ == "__main__":

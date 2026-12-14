@@ -77,8 +77,8 @@
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderPanel.css",
-      "size": 16678,
-      "date": 134413717319538496
+      "size": 16619,
+      "date": 134417246223147988
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderPanel.html",
@@ -87,8 +87,8 @@
     },
     {
       "path": "html_ui/ingamePanels/GateFinderPanel/GateFinderPanel.js",
-      "size": 293151,
-      "date": 134417189167471250
+      "size": 287344,
+      "date": 134417246223137274
     },
     {
       "path": "html_ui/Pages/VCockpit/Instruments/FNX32X/EFB/EfbHost_Captain.html",

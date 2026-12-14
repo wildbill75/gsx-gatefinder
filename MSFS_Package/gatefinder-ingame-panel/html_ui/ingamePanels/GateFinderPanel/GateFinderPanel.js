@@ -3160,7 +3160,6 @@ class GSXGateFinderPanel extends TemplateElement {
         let sig = JSON.stringify([
             this.activePhase, aptData.icao, aptData.name, aptData.gate, aptData.gate_display, aptData.msfs_stand, aptData.gsx_alias, aptData.gate_source, aptData.atc_runway_source,
             aptData.selected_runway, aptData.atc_runway, aptData.bypassed_summary,
-            JSON.stringify(data.gsx_offer || {}), Boolean(this._gsxBusy),
             cam.s1, cam.s2, cam.s3, cam.s4, uiS
         ]);
 
@@ -3926,62 +3925,6 @@ class GSXGateFinderPanel extends TemplateElement {
 
         gateCard.appendChild(row2);
 
-        // GSX profile line inside Card 1: only when a profile can be created, or was just created
-        let gsxOffer = (flightData && flightData.gsx_offer) || {};
-        let gsxNext = gsxOffer.next || "";   // one airport at a time: departure, then arrival
-        let gsxDone = gsxOffer.created || [];
-        if (gsxNext || gsxDone.length) {
-            let profBox = document.createElement("div");
-            profBox.className = "gsx-prof-strip";
-            profBox.style.cssText = isEfbMode
-                ? "margin-top:12px;padding:8px 6px 2px 6px;border-top:1px solid rgba(255,255,255,0.08);text-align:center;"
-                : ("margin-top:" + spPx(8) + ";padding:" + padPx(7) + " " + padPx(8) + ";background-color:#15181E;border-radius:8px;box-sizing:border-box;width:100%;");
-
-            let addLine = (text, color) => {
-                let lbl = document.createElement("div");
-                lbl.style.cssText = "font-size:" + (isEfbMode ? "11px" : scPx(10.5)) + ";font-weight:700;color:" + color
-                    + ";margin-bottom:" + (isEfbMode ? "7px" : spPx(6)) + ";line-height:1.3;white-space:normal;";
-                lbl.innerText = text;
-                profBox.appendChild(lbl);
-            };
-            if (gsxDone.length) {
-                // one restart reminder, once there is nothing left to ask
-                addLine("GSX profile created: " + gsxDone.join(" \u00b7 ") + "."
-                    + (gsxNext ? "" : " Restart Couatl from the GSX menu, preferably before departure."), gsxNext ? "#94A3B8" : "#4ADE80");
-            }
-            if (gsxNext) {
-                addLine("No GSX profile for " + (gsxOffer.next_phase || "") + " " + gsxNext, "#94A3B8");
-                let busy = Boolean(this._gsxBusy);
-                let btn = document.createElement("div");
-                btn.className = "gsx-prof-btn";
-                btn.style.cssText = "display:block;background-color:" + (busy ? "#2B303B" : "#0A86C2") + ";color:#FFFFFF;font-size:"
-                    + (isEfbMode ? "11px" : scPx(10.5)) + ";font-weight:700;line-height:1.2;padding:" + (isEfbMode ? "6px 10px" : padPx(6) + " " + padPx(8))
-                    + ";border-radius:6px;text-align:center;cursor:" + (busy ? "default" : "pointer") + ";user-select:none;box-sizing:border-box;";
-                btn.innerText = busy ? "Creating..." : "Create GSX Profile";
-                if (!busy) {
-                    btn.addEventListener("click", (e) => {
-                        e.stopPropagation();
-                        this.triggerGsxProfileAction("create_gsx_profiles", gsxNext);
-                    });
-                }
-                profBox.appendChild(btn);
-                if (!busy) {
-                    let later = document.createElement("div");
-                    later.className = "gsx-prof-btn";
-                    later.style.cssText = btn.style.cssText;
-                    later.style.backgroundColor = "#2B303B";
-                    later.style.marginTop = isEfbMode ? "6px" : spPx(5);
-                    later.innerText = "Later";
-                    later.addEventListener("click", (e) => {
-                        e.stopPropagation();
-                        this.triggerGsxProfileAction("later_gsx_profile", gsxNext);
-                    });
-                    profBox.appendChild(later);
-                }
-            }
-            gateCard.appendChild(profBox);
-        }
-
         sidebar.appendChild(gateCard);
 
         // ============================================================
@@ -4224,53 +4167,6 @@ class GSXGateFinderPanel extends TemplateElement {
         }
     }
 
-    showGsxProfileToast(msg, isError) {
-        let efb = this.querySelector("#EFBContainer") || this;
-        let toast = this.querySelector("#GsxProfileToast");
-        let isFenix = Boolean(window.IS_FENIX_EFB_APP);
-        if (!toast) {
-            toast = document.createElement("div");
-            toast.id = "GsxProfileToast";
-            efb.appendChild(toast);
-        }
-        toast.style.cssText =
-            "position:absolute;top:" + (isFenix ? "74px" : "56px") + ";left:50%;transform:translateX(-50%);" +
-            "background-color:#2B303B;color:" + (isError ? "#F87171" : "#4ADE80") + ";" +
-            "font-size:" + (isFenix ? "18px" : "13px") + ";font-weight:700;" +
-            "padding:" + (isFenix ? "12px 22px" : "9px 18px") + ";border-radius:8px;" +
-            "z-index:130;pointer-events:none;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,0.65);";
-        toast.innerText = msg;
-        toast.style.display = "block";
-        if (this._gsxProfToastTimer) clearTimeout(this._gsxProfToastTimer);
-        this._gsxProfToastTimer = setTimeout(() => {
-            if (toast) toast.style.display = "none";
-        }, 4200);
-    }
-
-    triggerGsxProfileAction(action, icao) {
-        if (this._gsxBusy) return;
-        this._gsxBusy = true;
-        this.lastSidebarSig = "";
-        if (this.currentData) this.renderData(this.currentData, false);
-        let done = (fd, message) => {
-            this._gsxBusy = false;
-            if (fd) {
-                ["departure", "arrival"].forEach(ph => {
-                    if (fd[ph] && fd[ph].icao && !fd[ph].chart_data && this.rawCharts[fd[ph].icao]) {
-                        fd[ph].chart_data = this.rawCharts[fd[ph].icao];
-                    }
-                });
-                this.currentData = fd;
-            }
-            this.lastSidebarSig = "";
-            if (this.currentData) this.renderData(this.currentData, false);
-            if (message) this.showGsxProfileToast(message, true);
-        };
-        fetch(this.getApiBase() + "/api/" + action + "?icao=" + encodeURIComponent(icao), { cache: "no-store" })
-            .then(r => r.json())
-            .then(res => done(res && res.flight_data, res && res.errors && res.errors[0]))
-            .catch(() => done(null, "Connection error with GateFinder (GSX profile)."));
-    }
 
     showAtcRunwayModal(atcSrc, icao, atcRwy, chosenRwy, onConfirm) {
         let modal = this.querySelector("#AtcRunwayModal");

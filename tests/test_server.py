@@ -22,12 +22,11 @@ import backend
 
 b = backend.GateFinderBackend.__new__(backend.GateFinderBackend)
 for name in ("set_active_runway", "set_custom_taxi_via", "change_arrival_airport", "change_departure_airport",
-             "clear_all_gatefinder_gsx_profiles", "check_simbrief_vs_msfs_mismatch", "get_airline_pill_png_bytes",
+             "check_simbrief_vs_msfs_mismatch", "get_airline_pill_png_bytes",
              "interop_hub", "config"):
     setattr(b, name, MagicMock())
 b.get_dynamic_flight_data = MagicMock(return_value={"ok": 1})
 b.get_airline_pill_png_bytes.return_value = b"PNG"
-b.clear_all_gatefinder_gsx_profiles.return_value = {"ok": True}
 b.config.settings = {}
 b.start_server()
 for _ in range(100):
@@ -81,22 +80,22 @@ for h in (f"localhost:{PORT}", f"{socket.gethostname()}:{PORT}", f"{socket.getho
     expect(f"hote {h.rsplit(':', 1)[0]}", 200, "/api/current", host=h)
 
 print("--- attaques")
-b.clear_all_gatefinder_gsx_profiles.reset_mock()
+b.set_active_runway.reset_mock()
 b.interop_hub.reset_mock()
-expect("fetch depuis un site web", 403, "/api/clear_all_gsx_profiles", {"Origin": evil}, acao=None)
+expect("fetch depuis un site web", 403, "/api/set_runway?phase=arrival&rwy=27L", {"Origin": evil}, acao=None)
 expect("balise image depuis un site web", 403, "/api/reposition_aircraft?gate=A1", {"Sec-Fetch-Site": "cross-site"}, acao=None)
-expect("lien ou redirection (Referer etranger)", 403, "/api/clear_all_gsx_profiles", {"Referer": evil + "/"}, acao=None)
-expect("tablette visee depuis un site web", 403, "/api/clear_all_gsx_profiles", {"Referer": evil + "/"}, host=LAN)
-expect("iframe bac a sable (Origin null)", 403, "/api/clear_all_gsx_profiles", {"Origin": "null", "Sec-Fetch-Site": "cross-site"})
-expect("autre application web du PC", 403, "/api/clear_all_gsx_profiles", {"Sec-Fetch-Site": "same-site"})
-expect("DNS rebinding sur l'API", 403, "/api/clear_all_gsx_profiles", host=f"evil.example:{PORT}")
+expect("lien ou redirection (Referer etranger)", 403, "/api/set_runway?phase=arrival&rwy=27L", {"Referer": evil + "/"}, acao=None)
+expect("tablette visee depuis un site web", 403, "/api/set_runway?phase=arrival&rwy=27L", {"Referer": evil + "/"}, host=LAN)
+expect("iframe bac a sable (Origin null)", 403, "/api/set_runway?phase=arrival&rwy=27L", {"Origin": "null", "Sec-Fetch-Site": "cross-site"})
+expect("autre application web du PC", 403, "/api/set_runway?phase=arrival&rwy=27L", {"Sec-Fetch-Site": "same-site"})
+expect("DNS rebinding sur l'API", 403, "/api/set_runway?phase=arrival&rwy=27L", host=f"evil.example:{PORT}")
 expect("DNS rebinding sur la page", 403, "/", host=f"evil.example:{PORT}")
 expect("nom imitant le PC", 403, "/api/current", host=f"{socket.gethostname()}.evil.example:{PORT}")
 expect("adresse 0.0.0.0", 403, "/api/current", host=f"0.0.0.0:{PORT}")
 expect("preflight depuis un site web", 403, "/api/current", {"Origin": evil}, method="OPTIONS", acao=None)
 expect("HEAD sur un fichier local", 501, "/settings.json", method="HEAD")
 expect("GET sur un fichier local", 404, "/settings.json")
-ran = b.clear_all_gatefinder_gsx_profiles.called or b.interop_hub.reposition_aircraft_to_gate.called
+ran = b.set_active_runway.called or b.interop_hub.reposition_aircraft_to_gate.called
 results.append(not ran)
 print(f"{'ECHEC' if ran else 'OK   '} aucune action executee par les requetes refusees")
 

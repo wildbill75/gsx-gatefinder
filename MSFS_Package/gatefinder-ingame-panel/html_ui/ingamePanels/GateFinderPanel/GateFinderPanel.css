@@ -819,7 +819,3 @@ body.sidebar-collapsed gsx-gatefinder-panel .map-collapsed-apt-title {
 #BtnAtcModalKeep, #BtnLiveStandKeep {
     margin-right: 8px;
 }
-
-.gsx-prof-btn:hover {
-    filter: brightness(1.12);
-}

@@ -1,4 +1,4 @@
-"""Regression checks for the five confirmed bugs. Usage: python -B tests/test_fixes.py
+"""Regression checks for four confirmed bugs. Usage: python -B tests/test_fixes.py
 Works only in temporary folders: no server, no SimConnect, no real GSX or install folder."""
 import ast, ctypes, os, subprocess, sys, tempfile, threading, traceback
 from ctypes import wintypes
@@ -27,77 +27,6 @@ def put(path, text):
 def get(path):
     with open(path) as f:
         return f.read()
-
-
-def ini_py(d):
-    return {n: get(os.path.join(d, n)) for n in sorted(os.listdir(d)) if n.lower().endswith((".ini", ".py"))}
-
-
-def all_contents(d):
-    return sorted(get(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs)
-
-
-# ---------------------------------------------------------------- 1. GSX restore
-import gsx_profile_generator as g
-
-
-def _old_backup(d, icao):
-    """Sets profiles aside the way GateFinder 2.1.4 did: a second copy gets a `_bak_<time>` suffix."""
-    bdir = os.path.join(d, g.BACKUP_FOLDER_NAME, icao)
-    os.makedirs(bdir, exist_ok=True)
-    for fn in g.find_airport_gsx_files(d, icao)[1]:
-        stem, ext = os.path.splitext(fn)
-        dst, stamp, seq = os.path.join(bdir, fn), 1700000000, 0
-        while os.path.exists(dst):
-            seq += 1
-            dst = os.path.join(bdir, f"{stem}_bak_{stamp}_{seq}{ext}")
-        os.rename(os.path.join(d, fn), dst)
-
-
-def _remove_all(d):
-    g.resolve_gsx_profiles_dir = lambda config=None: d
-    class _B: config = None
-    return g.GSXProfileGenerator(_B()).clear_all_gatefinder_profiles()
-
-
-def restore_latest_without_duplicates():
-    with tempfile.TemporaryDirectory() as d:
-        for v in ("v1", "v2", "v3"):          # three generate cycles within one second
-            put(os.path.join(d, "lfpg-x.ini"), v)
-            _old_backup(d, "LFPG")
-        _remove_all(d)
-        assert ini_py(d) == {"lfpg-x.ini": "v3"}, ini_py(d)
-        assert all_contents(d) == ["v1", "v2", "v3"], f"a version was lost: {all_contents(d)}"
-        assert not g._backed_up_files(d, "LFPG")
-
-
-def restore_keeps_newer_user_file():
-    with tempfile.TemporaryDirectory() as d:
-        put(os.path.join(d, "lfpg-x.ini"), "old-ini")
-        put(os.path.join(d, "lfpg-x.py"), "old-py")
-        _old_backup(d, "LFPG")
-        put(os.path.join(d, "gatefinder_LFPG.ini"), "gf")
-        put(os.path.join(d, "lfpg-x.ini"), "new-ini")        # reinstalled by the user, no .py
-        res = _remove_all(d)
-        assert ini_py(d) == {"lfpg-x.ini": "new-ini"}, ini_py(d)
-        assert res["ok"] and res["restored_count"] == 0, res
-        assert all_contents(d) == ["new-ini", "old-ini", "old-py"], all_contents(d)
-
-
-def restore_simple_case():
-    with tempfile.TemporaryDirectory() as d:
-        put(os.path.join(d, "lfpg-x.ini"), "ini")
-        put(os.path.join(d, "lfpg-x.py"), "py")
-        _old_backup(d, "LFPG")
-        put(os.path.join(d, "gatefinder_LFPG.ini"), "gf")
-        _remove_all(d)
-        assert ini_py(d) == {"lfpg-x.ini": "ini", "lfpg-x.py": "py"}, ini_py(d)
-        assert not os.path.exists(os.path.join(d, g.BACKUP_FOLDER_NAME)), "empty backup folder left"
-
-
-check("1a restauration: derniere version, sans doublon ni perte", restore_latest_without_duplicates)
-check("1b restauration: fichier plus recent conserve", restore_keeps_newer_user_file)
-check("1c restauration: cas simple inchange", restore_simple_case)
 
 
 # ---------------------------------------------------------------- 2 and 3. updater script

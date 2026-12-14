@@ -2,41 +2,46 @@
 
 ## Version 2.1.5 (Latest Release)
 
-### 🛣️ Manual Taxiway Route Builder & Lido Map Badge Interaction Fixes
-- **Client-Owned Ordered Taxiway List & Proper Toggle Semantics (`GateFinderPanel.js`, `src/backend.py`, `src/gui.py`):**
-  - Replaced stateless single-item taxiway toggles with a client-owned ordered pick list sent in full via `/api/set_taxi_via?via=A,B,C` and serialized through an in-flight request queue so fast double-clicks or VR jitter never drop or cancel clicks.
-  - Clicking a map taxiway badge adds it to the ordered pick list and turns it green; clicking a selected taxiway again switches it off, wherever it is in the list; clicking a sidebar pill removes by exact index instead of by name.
-  - Disabled automatic detour pruning (`prune_conflicting_taxi_via`) and topological re-sorting (`_topo_key`) for manual user picks so the exact user-chosen sequence is always respected.
-- **A* Routing Admissibility, Loop Preservation & Departure Holding Points (`src/taxi_router.py`):**
-  - Scaled the A* heuristic cleanly (`0.10 * haversine` when taxiway picks are active, `<= 0.12` edge multiplier) so A* reliably routes through user-picked taxiways that temporarily head away from the runway or stand.
-  - Applied a light cost penalty to unnamed apron/taxilane edges so routes stay on named taxiways instead of cutting across unnamed apron shortcuts.
-  - Refined `_strip_route_loops` to remove only exact zero-distance duplicates and back-and-forth dead-end spikes while preserving intentional revisits (`A -> B -> A`) and real loops containing picked taxiways.
-  - Fixed `_find_atc_departure_holding_node` to ignore mid-field runway crossings and far high-speed exits beyond 60% of runway length from the active departure threshold so departure routes never terminate early mid-field.
-- **1:1 Sidebar Pills, Unused Pick Warnings & Protection Against Silent Wipes:**
-  - In manual mode (`custom_taxi_mode`), sidebar clearance pills now render directly from the user's ordered `atc_taxi_via` list with index-based removal, and any nonexistent or disconnected pick is kept visible and flagged in amber (`!`) on both the sidebar and Lido map instead of being silently deleted.
-  - Preserved `custom_taxi_mode` and `atc_taxi_via` across manual runway changes (recomputing the route to the new runway with existing picks), prevented BeyondATC / SayIntentions (`on_external_atc_taxi_via_detected`) from overwriting manual user picks until **Auto** is clicked, and guarded `set_custom_taxi_via` / `set_active_runway` with `_route_calc_lock`.
-- **Improved Map Badge Visibility & Closest-Distance Click Hit-Testing:**
-  - Enabled clickable map badges for named `taxilane` edges (e.g., `INN 5`) in addition to standard taxiways, increased badge length limit to 10 characters, reduced badge spacing thresholds with a fallback pass so short connectors always get a clickable badge, and updated canvas hit-testing to choose between overlapping runway threshold circles and taxiway badges by closest pixel distance.
+### 🛣️ Taxi Route Builder
+- **Your picks stay yours:** click taxiways on the map in the order you want. Click a green badge again to remove it, or click a pill to remove that exact step.
+- **No more silent changes:** a taxiway that cannot be used on the route stays visible and is flagged in amber (`!`). Your picks are kept when you change runway, and BeyondATC / SayIntentions no longer overwrite them until you press **Auto**.
+- **Fast clicks:** several clicks in a row (mouse, tablet or VR) are now applied in order.
+- **More badges:** named taxilanes and short connectors now get a clickable badge. When a badge and a runway threshold overlap, the closest one wins.
+- **Fixed invisible click zones** left behind after a zoom or a pan, which could select a random taxiway.
 
-### 🚀 Universal MSFS BGL Parking-First Engine & On-Demand GSX Profiles
-- **Global MSFS 2020 / MSFS 2024 Multi-Layer BGL & Live `TAXI_PARKING` Complete Stand Coverage (`APRON 5`, `479`, `502`, `503` & All `RAMP_GA*`):**
-  - Added multi-layer BGL `TAXI_PARKING` merging (`Official` base -> World Updates / `StreamedPackages` -> `Community` -> `Community2024`, including parking-only and apron-expansion patch BGLs with `0` runways or `< 6` taxi paths) so newly added aprons (e.g., `APRON 5` stands `502`, `503`) and every `RAMP_GA`, `RAMP_GA_SMALL`, `RAMP_GA_MEDIUM`, `RAMP_GA_LARGE`, `RAMP_CARGO`, `DOCK_GA`, and `GATE_*` position are preserved across the Lido map, Desktop & Panel stand pickers, and generated `gatefinder_<ICAO>.ini` / `.py` profiles.
-  - Hardened live MSFS 2020/2024 `SimConnect_RequestFacilityData(TAXI_PARKING)` using the latest MSFS 2024 SDK `SimConnect.dll`, explicit 64-bit `ctypes` bindings, `SIMCONNECT_RECV_ID_EXCEPTION` handling with automatic 7-field fallback, `SIMCONNECT_FACILITY_DATA_TYPE` decoding, `simconnect_debug.log` diagnostics, and Main Menu awareness (waiting until active flight instead of blacklisting cloud-streamed MSFS 2024 airports like `EVRA`, with automatic stand-label remapping, map/EFB live `_stand_rev` refresh, and automatic `gatefinder_<ICAO>.ini` upgrade).
-  - Fixed Desktop Manual Stand Picker (`_open_manual_stand_picker_modal`) so 100% of backend BGL/GSX stands appear with dual `Stand <MSFS> (Gate <Real>)` formatting and searchable aliases.
-- **Universal MSFS BGL Parking-First Resolution Engine Across ALL GSX Profiles:**
-  - Treats the active airport's MSFS BGL `TAXI_PARKING` record (`PARKING 218`, `GATE A 12`, `RAMP 4`, etc.) as the immutable primary stand identifier across third-party Flightsim.to GSX `.ini`/`.py` profiles, GateFinder-generated profiles, and default airports.
-  - Resolves every GSX `.ini` (`customname`) and `.py` (`CustomizedName`) entry back to its underlying MSFS BGL stand by section name and GPS proximity (`<= 25m`), storing `msfs_stand` and `gsx_alias` separately so top Departure/Arrival pills, the sidebar hero stand card, ATC taxi clearance badges, and Lido map tags/tooltips consistently display `STAND 218 (Gate C25)` (or `STAND 218` when no distinct alias exists).
-- **Airport Naming (`EVRA - Riga Intl`), `AFL` (`Aeroflot`) & 50/50 Split-Screen Polish:**
-  - Expanded built-in airport display names (`EVRA - Riga Intl`, Baltic, Eastern European, Nordic, Mediterranean, MENA, US & APAC hubs) and prevented unknown airport fallbacks from duplicating the ICAO code as `EVRA - Evra`.
-  - Verified `AFL` maps cleanly to `Aeroflot` (including telephony callsign `AEROFLOT`) while `AFR` remains `Air France`.
-  - Lowered minimum window dimensions (`780 x 560` DPI-scaled) with responsive `SimBrief` / `DEP` / `ARR` header compaction so GateFinder snaps cleanly into a 50/50 split-screen on 1080p monitors at 100%, 125%, and 150% DPI scaling.
-- **GSX Profiles On Demand, Airline Codes Only (`src/gsx_profile_generator.py`):**
-  - When an airport of your flight has no GSX profile (neither in the GSX folder nor inside its scenery) and GateFinder knows which airlines use its stands, the airport panel shows **Create GSX Profile**. One airport is asked about at a time, departure first and then arrival; **Later** skips it until GateFinder restarts. Nothing is generated without that click.
-  - The file is named `<icao>-gatefinder.ini`, the form GSX loads, and only holds the airline codes of each stand. Parking system, marshaller, jetways, buses, pushback and ground operators stay automatic in GSX.
-  - An existing profile is never rewritten, so your own edits made in GSX are kept. Restart Couatl from the GSX menu to load a new profile.
-  - GateFinder keeps using the simulator's stand list: its own partial profiles are not read back.
-  - **Settings > GSX Profiles > Remove GateFinder Profiles** removes the files GateFinder made (including the older `gatefinder_<ICAO>` ones, which GSX never loaded) and restores any profile an earlier version had moved to `_GateFinder_Backup`.
-  - The batch "default profiles" generation and the silent automatic generation are gone.
+### 🗺️ Routing
+- The route is no longer cut off when it runs along another runway before reaching yours.
+- Departure routes are much less likely to stop early at a mid-field crossing or a far exit.
+- Routes prefer named taxiways over unnamed apron shortcuts, and follow your picks even when they first head away from the runway or the stand.
+
+### 🅿️ Stands & Gates
+- **Many more stands found:** MSFS parking positions are now read from all scenery layers (base sim, World Updates, streamed packages and Community add-ons), including GA, cargo and new apron areas.
+- **MSFS stand number first:** when your GSX profile or scenery uses another name, both are shown, for example `STAND 218 (Gate C25)`.
+- The manual stand picker lists these stands and can be searched by either name.
+- Better airport names (for example `EVRA - Riga Intl`).
+- Added airline data for **London Stansted (EGSS)**.
+
+### 📱 Panel, EFB & Web EFB
+- The map re-frames itself when you resize the window or rotate your tablet, and keeps your zoom.
+- Phone layout: departure and arrival no longer overlap.
+- With larger text (125 % and more), buttons now wrap instead of leaving the screen.
+- Fenix EFB: **Clear** and **Auto** buttons are twice as tall.
+- **Open Web EFB** now opens the local address on your PC. Tablets and phones still use the network address (Copy URL or QR code).
+
+### 🐛 Stability
+- Fixed a memory leak that grew for as long as GateFinder was running.
+- Airline logos no longer disappear from the app header.
+- Fixed a crash when repositioning to a gate without coordinates.
+- From this version on, the built-in updater keeps your downloaded taxi charts and no longer leaves a half-installed update if GateFinder is still running.
+
+### 🔒 Security
+- The built-in web server now refuses requests coming from other websites open in your browser.
+- Names coming from online maps, GSX profiles and SimBrief are always displayed as plain text.
+- Airline logos are now downloaded with server certificate verification.
+
+### 📦 Installation
+- **New:** a classic installer (English / French), no administrator rights needed. Updating an installed version keeps your settings.
+- **After updating,** reinstall the in-sim panel from GateFinder (**Install MSFS EFB** and, if you use it, **Install Fenix EFB**), then restart your flight.
 
 ---
 

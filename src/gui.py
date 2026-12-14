@@ -618,37 +618,6 @@ class SettingsView(ctk.CTkFrame):
 
 
         # ==================================================================
-        # CARD: GSX PROFILE GENERATOR
-        # ==================================================================
-        c_gsx = _make_section_card("GSX PROFILES", subtitle_text="Airline codes for airports without a profile")
-
-        gsx_batch_col = ctk.CTkFrame(c_gsx, fg_color="transparent")
-        gsx_batch_col.grid(row=0, column=0, columnspan=2, sticky="w", pady=1)
-
-        gsx_batch_row = ctk.CTkFrame(gsx_batch_col, fg_color="transparent")
-        gsx_batch_row.pack(fill="x", anchor="w")
-
-        self.btn_clear_gf_gsx = ctk.CTkButton(
-            gsx_batch_row,
-            text="Remove GateFinder Profiles",
-            width=176,
-            height=26,
-            corner_radius=6,
-            fg_color="#374151",
-            hover_color="#4B5563",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self.clear_all_gatefinder_gsx_profiles_ui
-        )
-        self.btn_clear_gf_gsx.pack(side="left")
-        Tooltip(self.btn_clear_gf_gsx, "Removes the files GateFinder created in your GSX folder and restores any original it had set aside. Profiles you installed stay untouched.")
-
-        self.lbl_batch_gsx_status = ctk.CTkLabel(
-            gsx_batch_col, text="", font=ctk.CTkFont(size=11), text_color="#94A3B8", anchor="w", justify="left"
-        )
-
-        # ==================================================================
         # CARD 3: PERFORMANCE & SYSTEM
         # ==================================================================
         web_efb_url = (
@@ -1271,26 +1240,6 @@ class SettingsView(ctk.CTkFrame):
                         self.lbl_fenix_efb_status.configure(text="○ Not Installed", text_color="#94A3B8")
         except Exception:
             pass
-
-    def clear_all_gatefinder_gsx_profiles_ui(self):
-        if not self.backend or not hasattr(self.backend, "clear_all_gatefinder_gsx_profiles"):
-            return
-        ans = messagebox.askyesno(
-            "Remove GateFinder Profiles?",
-            "Removes the files GateFinder created in your GSX folder and restores any original it had set aside.\n\n"
-            "Profiles you installed stay untouched."
-        )
-        if not ans:
-            return
-        self.save_settings_silent()
-        try:
-            res = self.backend.clear_all_gatefinder_gsx_profiles()
-            msg = str(res.get("message") or "Removed 0 GateFinder GSX files")
-            col = "#4ADE80" if res.get("ok") else "#F87171"
-            self.lbl_batch_gsx_status.configure(text=msg, text_color=col)
-        except Exception as e:
-            self.lbl_batch_gsx_status.configure(text=f"Error: {e}", text_color="#F87171")
-        self.lbl_batch_gsx_status.pack(anchor="w", pady=(3, 0))
 
     def run_uninstall(self):
         ans = messagebox.askyesno(
@@ -5334,7 +5283,6 @@ class GUIApp(ctk.CTk):
             if fd:
                 if force_gui_sync:
                     self.last_flight_data = fd
-                self._update_sidebar_gsx_profile_strip(fd.get("gsx_offer"))
                 u_ac = fd.get("user_aircraft") or {}
 
                 # Auto-switch tab to Arrival immediately when Wheels-Off (is_airborne == True)
@@ -5738,7 +5686,6 @@ class GUIApp(ctk.CTk):
                     self._sb_gsx_tip.text = tip_gsx
                     self._sb_gsx_pill.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(0, 0))
 
-        self._update_sidebar_gsx_profile_strip()
 
     def _on_root_configure(self, event=None):
         if event is not None and event.widget != self:
@@ -9571,57 +9518,6 @@ class GUIApp(ctk.CTk):
         self._sb_gsx_tip = Tooltip(self._sb_gsx_pill, "Click to manually sync GSX Pro with the arrival stand")
         self._sb_gsx_tip.bind_child(self._sb_gsx_lbl)
 
-        # Flat GSX Profile Generator strip inside Card 1
-        self._sb_gsx_prof_box = ctk.CTkFrame(
-            gate_card, fg_color="#15181E", corner_radius=8, border_width=0
-        )
-        self._sb_gsx_prof_box.pack(fill="x", padx=14, pady=(0, 12))
-
-        self._sb_gsx_prof_status_lbl = ctk.CTkLabel(
-            self._sb_gsx_prof_box,
-            text="No GSX profile",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color="#94A3B8",
-            anchor="w",
-            justify="left",
-            wraplength=230
-        )
-        self._sb_gsx_prof_status_lbl.pack(fill="x", padx=10, pady=(7, 5))
-
-        self._sb_gsx_prof_btns_row = ctk.CTkFrame(self._sb_gsx_prof_box, fg_color="transparent", border_width=0)
-        self._sb_gsx_prof_btns_row.pack(fill="x", padx=10, pady=(0, 8))
-
-        self._btn_sb_gen_gsx = ctk.CTkButton(
-            self._sb_gsx_prof_btns_row,
-            text="Create GSX Profile",
-            height=26,
-            corner_radius=6,
-            fg_color="#0A86C2",
-            hover_color="#0973A8",
-            border_width=0,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_click_create_gsx_profiles
-        )
-        self._btn_sb_gen_gsx.pack(side="left", fill="x", expand=True)
-        Tooltip(self._btn_sb_gen_gsx, "Writes the airlines of each stand into a new GSX profile. Everything else stays automatic.")
-
-        self._btn_sb_later_gsx = ctk.CTkButton(
-            self._sb_gsx_prof_btns_row,
-            text="Later",
-            width=56,
-            height=26,
-            corner_radius=6,
-            fg_color="#2B303B",
-            hover_color="#383E4C",
-            border_width=0,
-            text_color="#E2E8F0",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=self._on_click_later_gsx_profile
-        )
-        self._btn_sb_later_gsx.pack(side="right", padx=(4, 0))
-        Tooltip(self._btn_sb_later_gsx, "Not now. GateFinder asks again the next time it starts.")
-        self._sb_gsx_prof_box.pack_forget()
 
         # Card 2: ATC Taxi Clearance & Flight Status Card (Borderless, hugs content height)
         route_card = ctk.CTkFrame(sidebar, fg_color="#1B1E24", corner_radius=12, border_width=0)
@@ -9724,8 +9620,6 @@ class GUIApp(ctk.CTk):
                         self._sb_city_lbl.pack_configure(pady=(0, 6))
                     self._sb_gate_pill_lbl.pack_configure(pady=(2, 8))
                     self._sb_pills_grid.pack_configure(pady=(0, 6))
-                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_manager():
-                        self._sb_gsx_prof_box.pack_configure(pady=(0, 8))
                     self._sb_clearance_hdr_row.pack_configure(pady=(8, 6))
                     self.clearance_pills_frame.pack_configure(pady=(0, 8))
                     self._sb_traffic_hdr_lbl.pack_configure(pady=(8, 4))
@@ -9737,8 +9631,6 @@ class GUIApp(ctk.CTk):
                         self._sb_city_lbl.pack_configure(pady=(0, 14))
                     self._sb_gate_pill_lbl.pack_configure(pady=(4, 18))
                     self._sb_pills_grid.pack_configure(pady=(0, 10))
-                    if hasattr(self, "_sb_gsx_prof_box") and self._sb_gsx_prof_box.winfo_manager():
-                        self._sb_gsx_prof_box.pack_configure(pady=(0, 12))
                     self._sb_clearance_hdr_row.pack_configure(pady=(12, 8))
                     self.clearance_pills_frame.pack_configure(pady=(0, 12))
                     self._sb_traffic_hdr_lbl.pack_configure(pady=(12, 6))
@@ -9751,77 +9643,6 @@ class GUIApp(ctk.CTk):
         lfd = getattr(self, "last_flight_data", None) or {}
         apt = lfd.get(self.active_phase) or {}
         return str(apt.get("icao") or "").strip().upper()
-
-    def _update_sidebar_gsx_profile_strip(self, offer=None):
-        """Shows the GSX line only when a profile can be created, or was just created."""
-        try:
-            box = getattr(self, "_sb_gsx_prof_box", None)
-            if not box or not box.winfo_exists():
-                return
-            if offer is None:
-                offer = (getattr(self, "last_flight_data", None) or {}).get("gsx_offer")
-            offer = offer or {}
-            todo = offer.get("next") or ""  # one airport at a time: departure, then arrival
-            phase = offer.get("next_phase") or ""
-            done = offer.get("created") or []
-            error = getattr(self, "_gsx_create_error", "")
-            sig = (todo, phase, tuple(done), error)
-            if getattr(self, "_last_sb_gsx_prof_sig", None) == sig:
-                return
-            self._last_sb_gsx_prof_sig = sig
-
-            lines = []
-            if done:
-                made = f"GSX profile created: {' \u00b7 '.join(done)}."
-                if not todo:  # one reminder, once there is nothing left to ask
-                    made += " Restart Couatl from the GSX menu, preferably before departure."
-                lines.append(made)
-            if todo:
-                lines.append(f"No GSX profile for {phase} {todo}")
-            if error:
-                lines.append(error)
-            if not lines:
-                box.pack_forget()
-                return
-            colour = "#F87171" if error else ("#4ADE80" if done and not todo else "#94A3B8")
-            self._gsx_next_icao = todo
-            self._sb_gsx_prof_status_lbl.configure(text="\n".join(lines), text_color=colour)
-            if todo:
-                if not self._sb_gsx_prof_btns_row.winfo_manager():
-                    self._sb_gsx_prof_btns_row.pack(fill="x", padx=10, pady=(0, 8))
-                self._btn_sb_gen_gsx.configure(state="normal", text="Create GSX Profile")
-            elif self._sb_gsx_prof_btns_row.winfo_manager():
-                self._sb_gsx_prof_btns_row.pack_forget()
-            if not box.winfo_manager():
-                box.pack(fill="x", padx=14, pady=(0, 12))
-        except Exception:
-            pass
-
-    def _on_click_create_gsx_profiles(self):
-        if not self.backend or not hasattr(self.backend, "create_gsx_profiles"):
-            return
-        self._gsx_create_error = ""
-        self._btn_sb_gen_gsx.configure(state="disabled", text="Creating...")
-        icao = getattr(self, "_gsx_next_icao", "")
-
-        def _job():
-            try:
-                res = self.backend.create_gsx_profiles(icao)
-                self._gsx_create_error = "; ".join(res.get("errors") or [])[:120]
-            except Exception as e:
-                self._gsx_create_error = f"Error: {e}"[:120]
-            self._last_sb_gsx_prof_sig = None
-            self.backend._gui_sync_needed = True  # the main loop redraws the line
-
-        self._run_recurring("gsx", _job)
-
-    def _on_click_later_gsx_profile(self):
-        if not self.backend or not hasattr(self.backend, "put_off_gsx_profile"):
-            return
-        self._gsx_create_error = ""
-        self.backend.put_off_gsx_profile(getattr(self, "_gsx_next_icao", ""))
-        self._last_sb_gsx_prof_sig = None
-        self.backend._gui_sync_needed = True
 
     def _set_sidebar_collapsed(self, collapsed: bool, save_cfg: bool = True):
         self._sidebar_collapsed = bool(collapsed)
@@ -10553,7 +10374,6 @@ class GUIApp(ctk.CTk):
         else:
             self._sb_gsx_pill.grid_remove()
 
-        self._update_sidebar_gsx_profile_strip()
 
         sel_rwy = airport_data.get("selected_runway") or "RWY"
         tr = airport_data.get("taxi_route") or {}
